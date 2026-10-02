@@ -78,10 +78,9 @@ namespace Ceras.SourceGenerator
             }
             sb.AppendLine();
 
-            sb.AppendLine("        protected override void Initialize()");
-            sb.AppendLine("        {");
-            sb.AppendLine("        }");
-            sb.AppendLine();
+            // No Initialize override: FormatterBase already has an empty one and the serializer finds
+            // "Initialize" by name with Instance|NonPublic, which returns an inherited protected method.
+            // An empty override here was a no-op on every generated formatter.
 
             // --- Serialize ---
             sb.AppendLine($"        public override void Serialize(global::System.Buffers.IBufferWriter<byte> writer, {typeFqn} value)");

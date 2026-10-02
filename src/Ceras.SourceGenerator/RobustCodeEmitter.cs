@@ -64,11 +64,10 @@ namespace Ceras.SourceGenerator {
 			}
 			sb.AppendLine();
 
-			// --- Initialize --------------------------------------------------------
-			sb.AppendLine("        protected override void Initialize()");
-			sb.AppendLine("        {");
-			sb.AppendLine("        }");
-			sb.AppendLine();
+			// No Initialize override is emitted: FormatterBase already has an empty one, and the
+			// serializer finds "Initialize" by name with Instance|NonPublic, which returns an inherited
+			// protected method. An empty override here was a no-op that only added a method to every
+			// generated formatter.
 
 			// --- Schema descriptor --------------------------------------------------
 			WriteSchemaDescriptor(sb, type, members, attrs);

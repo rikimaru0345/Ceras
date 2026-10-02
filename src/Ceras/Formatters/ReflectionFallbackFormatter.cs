@@ -234,11 +234,6 @@ namespace Ceras.Formatters
             InvokeCallback(_onAfterDeserialize, value);
         }
 
-        protected override void Initialize()
-        {
-            // This method is called by CerasSerializer via reflection after all dependencies are injected.
-        }
-
         internal override void DeserializeToMember(ref SequenceReader<byte> reader, object container, MemberInfo member)
         {
             T value = default!;

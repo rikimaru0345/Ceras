@@ -471,36 +471,21 @@ namespace Ceras.SourceGenerator
         /// Delegates carry method references; enumerators are ephemeral; reflection
         /// metadata is not restorable.  These are skipped unconditionally.
         /// <para>
-        /// Without <paramref name="blacklistPatterns"/> this is exactly the shape ban the runtime
-        /// applies (see <c>BannedTypes.IsBannedShape</c>) and it is the *only* reason a member is
-        /// reported: a member of a type the user marked <c>[Exclude]</c> was already handled above
-        /// (the type is not serialized at all, which is what the attribute asks for) and a type that
-        /// merely matches the user's generator blacklist is not a ban, it only means "no generated
-        /// formatter for this type".
+        /// This is exactly the shape ban the runtime applies (see <c>BannedTypes.IsBannedShape</c>) and it
+        /// is the *only* reason a member is reported: a member of a type the user marked <c>[Exclude]</c>
+        /// was already handled above (the type is not serialized at all, which is what the attribute asks
+        /// for), and a type that merely matches the user's generator blacklist is not a ban — it only
+        /// means "no generated formatter for this type", which is a different question this method does
+        /// not answer. The blacklist used to be an optional second argument here, but no caller ever
+        /// passed it, so the walk over the base-type chain it drove could only ever run empty.
         /// </para>
         /// </summary>
-        public static bool IsBanned(ITypeSymbol type, List<string>? blacklistPatterns = null)
+        public static bool IsBanned(ITypeSymbol type)
         {
             if (type is INamedTypeSymbol named)
             {
                 var fqnWithGlobal = named.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
                 var fqn = fqnWithGlobal.Replace("global::", "");
-
-                // Check against blacklist if provided
-                if (blacklistPatterns != null)
-                {
-                    var curBlacklist = named;
-                    while (curBlacklist != null)
-                    {
-                        string curFqn = curBlacklist.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat).Replace("global::", "");
-                        foreach (var p in blacklistPatterns)
-                        {
-                            if (p.EndsWith("*")) { if (curFqn.StartsWith(p.Substring(0, p.Length - 1))) return true; }
-                            else if (curFqn == p) return true;
-                        }
-                        curBlacklist = curBlacklist.BaseType;
-                    }
-                }
 
                 // Delegates, Actions, Funcs
                 if (fqn == "System.Delegate" || fqn == "System.MulticastDelegate") return true;
@@ -604,38 +589,19 @@ namespace Ceras.SourceGenerator
             bool isAccessible = symbol.DeclaredAccessibility == Accessibility.Public ||
                                 symbol.DeclaredAccessibility == Accessibility.Internal;
 
+            // Only fields are built here — the single call site below passes isField: true — so a property
+            // has no accessibility of its own to work out, and the read/write split the property half of
+            // this used to compute could never run. A field's read and write accessibility are the same
+            // question, and both become unwritable when the field is readonly.
+            //
+            // isField still goes to the SerializedMember rather than being dropped: it is what
+            // AccessorEmitter branches on when it decides between a by-ref field access and a property
+            // get/set pair, and it is one of the inputs to the member's stable name and its hash, so
+            // removing it would change every generated accessor and name.
+            bool isReadOnly = symbol is IFieldSymbol field && field.IsReadOnly;
+
             bool isReadAccessible = isAccessible;
-            bool isWriteAccessible = isAccessible;
-
-            bool isReadOnly = false;
-            if (symbol is IFieldSymbol field)
-            {
-                isReadOnly = field.IsReadOnly;
-            }
-
-            if (symbol is IPropertySymbol prop)
-            {
-                isReadOnly = prop.SetMethod == null || prop.SetMethod.IsInitOnly;
-
-                isReadAccessible = prop.GetMethod != null &&
-                                 (prop.GetMethod.DeclaredAccessibility == Accessibility.Public ||
-                                  prop.GetMethod.DeclaredAccessibility == Accessibility.Internal);
-
-                isWriteAccessible = true;
-                if (prop.SetMethod != null)
-                {
-                    isWriteAccessible = prop.SetMethod.DeclaredAccessibility == Accessibility.Public ||
-                                        prop.SetMethod.DeclaredAccessibility == Accessibility.Internal;
-                }
-                else
-                {
-                    isWriteAccessible = false;
-                }
-
-                isAccessible = isReadAccessible && isWriteAccessible;
-            }
-
-            if (isReadOnly) isWriteAccessible = false;
+            bool isWriteAccessible = !isReadOnly && isAccessible;
 
             return new SerializedMember(name, stableName, type, symbol.ContainingType, isField,
                 previousNames.ToArray(), isMonomorphic, isAccessible, isReadOnly,
