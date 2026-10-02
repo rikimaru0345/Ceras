@@ -140,6 +140,7 @@ namespace Ceras.Benchmarks
                 typeof(NetworkTransientBenchmarks),
                 typeof(ColdInitBenchmarks),
                 typeof(NetworkLoopBenchmarks),
+                typeof(BulkPrimitiveSaveBenchmarks),
             }).Run(args);
         }
 
