@@ -174,7 +174,14 @@ namespace Ceras.SourceGenerator {
 						// type; collections
 						// clear+refill; arrays reuse only on exact length; null sets null; aliases resolve
 						// through the object cache. Members that cannot be read start from default.
-						string initial = (m.Type.IsReferenceType && MemberExplorer.CanReadMember(m))
+						//
+						// This must NOT be gated on m.Type.IsReferenceType: a *value-type* member holds
+						// references of its own, and its formatter seeds those from the local it was
+						// handed — so `default` here silently discards the List/array the caller's struct
+						// already holds and allocates a fresh one instead. Seeding is harmless for the
+						// members that overwrite the local wholesale; the ones that only overwrite their
+						// reference fields are exactly the ones that need it.
+						string initial = MemberExplorer.CanReadMember(m)
 							? accessors.MemberReadExpression(m, "value")
 							: "default";
 						sb.AppendLine($"                {memberTypeFqn} {localName} = {initial};");
