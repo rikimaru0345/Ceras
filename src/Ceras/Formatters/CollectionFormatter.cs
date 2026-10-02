@@ -32,8 +32,9 @@ namespace Ceras.Formatters
             // A run of fixed-width primitives is the one case where the per-element path can be
             // replaced outright: the bytes are the same little-endian fields, so only the number of
             // times the buffer is asked for room changes. Everything else keeps going through the
-            // element formatter.
-            if (false && FixedWidthBulkWriter.TryWrite(writer, ar))
+            // element formatter. TryWrite writes nothing and answers false for a type it does not
+            // handle, so the fallback below is the only other writer of these bytes.
+            if (FixedWidthBulkWriter.TryWrite(writer, ar))
                 return;
 
             var f = _itemFormatter;
@@ -276,7 +277,12 @@ namespace Ceras.Formatters
             if (value is List<TItem> list)
             {
                 var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(list);
-                
+
+                // The bulk writer answers false for an element type it does not handle,
+                // so the loop below stays the only other writer of these bytes.
+                if (FixedWidthBulkWriter.TryWrite(writer, span))
+                    return;
+
                 for (int i = 0; i < span.Length; i++)
                     f.Serialize(writer, span[i]);
                 return;
@@ -284,7 +290,9 @@ namespace Ceras.Formatters
 
             if (value is TItem[] array)
             {
-                
+                if (FixedWidthBulkWriter.TryWrite(writer, array))
+                    return;
+
                 for (int i = 0; i < array.Length; i++)
                     f.Serialize(writer, array[i]);
                 return;
