@@ -15,6 +15,7 @@ namespace Ceras.Benchmarks
         CerasRobustSerializer _serializer;
         BenchWorld _world;
         byte[] _bytes;
+        byte[] _interpreterBytes;
 
         [GlobalSetup]
         public void Setup()
@@ -22,6 +23,13 @@ namespace Ceras.Benchmarks
             _serializer = BenchData.Robust();
             _world = BenchData.MakeWorld();
             _bytes = _serializer.Save(_world, 1);
+            // Forced once, here, because the forcing is a full clone of the payload plus a CRC32 over
+            // it: doing it inside the benchmark body reported that preparation under the interpreter's
+            // name, and the clone's bytes dominated the allocation column. What is left in the body is
+            // the load itself, which is what the row is for. The bytes are identical to what
+            // ForceInterpreter(_bytes) would return per call, so the measurement is unchanged apart
+            // from the setup no longer being counted.
+            _interpreterBytes = BenchData.ForceInterpreter(_bytes);
         }
 
         /// <summary>
@@ -59,7 +67,7 @@ namespace Ceras.Benchmarks
         public BenchWorld Robust_Load() => _serializer.Load<BenchWorld>(_bytes, 1);
 
         [Benchmark]
-        public BenchWorld Robust_Load_Interpreter() => _serializer.Load<BenchWorld>(BenchData.ForceInterpreter(_bytes), 1);
+        public BenchWorld Robust_Load_Interpreter() => _serializer.Load<BenchWorld>(_interpreterBytes, 1);
     }
 
     [MemoryDiagnoser]
