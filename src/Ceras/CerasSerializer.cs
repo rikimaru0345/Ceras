@@ -541,13 +541,53 @@ namespace Ceras
 		/// describe a null value, exactly like <see cref="Deserialize{T}(byte[])"/> — which is why
 		/// the result is nullable rather than a promise of a live instance.
 		/// </summary>
+		[return: MaybeNull]
 		protected async ValueTask<T?> LoadAsync<T>(Stream stream)
 		{
-			// For a real implementation we'd read in chunks, but for now we read everything
-			// to fulfill the API requirement.
-			var ms = new MemoryStream();
+			// The stream still has to be buffered — its length is not known up front — but it is
+			// buffered exactly once. ToArray() on top of the MemoryStream was a second full copy of the
+			// payload that nothing ever looked at, so a large save paid twice for its own bytes.
+			//
+			// The read goes through the MemoryStream's own buffer rather than through
+			// Deserialize(ref T, byte[], ref int, int), because that overload builds its sequence from
+			// buffer.Length, which is the buffer's *capacity* — and the buffer this stream grows is larger
+			// than the bytes it holds. Two things would have followed from handing it the whole buffer.
+			// The reader would see the unused tail as data, so a truncated stream would decode whatever
+			// followed the payload instead of running out of input. And the only way to bound the read
+			// there is to pass the length as expectedReadLength, which is a check performed *after* the
+			// read rather than a bound applied to it — so it would turn a stream with trailing bytes,
+			// tolerated until now, into an UnexpectedBytesConsumedException.
+			var ms = new MemoryStream(InitialCapacity(stream));
 			await stream.CopyToAsync(ms);
-			return Deserialize<T>(ms.ToArray());
+
+			// A SequenceReader over exactly the bytes that were read is what the byte[] path builds too,
+			// so every failure mode above this line is unchanged.
+			var reader = new SequenceReader<byte>(new ReadOnlySequence<byte>(ms.GetBuffer(), 0, (int)ms.Length));
+			T value = default!;
+			Deserialize(ref reader, ref value);
+			return value;
+		}
+
+		/// <summary>
+		/// Ceiling on how much is reserved up front from the length a stream claims it has left.
+		/// <para>
+		/// The reservation is only a hint: a MemoryStream still grows if the stream hands over more and
+		/// stops short if it hands over less. It is taken only when the stream can seek, because
+		/// <see cref="Stream.Length"/> is not one of the properties every stream supports and asking a
+		/// forward-only stream for it throws. It is capped because that length is a claim rather than a
+		/// promise — allocating it eagerly would let a stream that lies about its size choose an
+		/// allocation, and reserving a multi-gigabyte length up front costs more than the buffer doubling
+		/// it avoids.
+		/// </para>
+		/// </summary>
+		const int MaxPreallocatedCapacity = 4 * 1024 * 1024;
+
+		static int InitialCapacity(Stream stream)
+		{
+			if (!stream.CanSeek) return 0;
+			long remaining = stream.Length - stream.Position;
+			if (remaining <= 0) return 0;
+			return (int)Math.Min(remaining, MaxPreallocatedCapacity);
 		}
 
 		internal byte[] SerializeStatic(Type type) { var writer = new ArrayBufferWriter<byte>(); SerializeStatic(type, writer); return writer.WrittenSpan.ToArray(); }
