@@ -16,9 +16,9 @@ namespace Ceras.Benchmarks
     /// dotnet run --project samples/Ceras.Benchmarks -c Release -- --roadmap-bench  # BenchmarkDotNet harness
     /// </code>
     /// <para>
-    /// <c>--roadmap-quick</c>, <c>--network-loop</c> and <c>--self-check</c> exit non-zero when a
-    /// self-check fails, so they can be used as a smoke test. Always build <c>-c Release</c>: a Debug
-    /// build's unoptimized timings are not comparable with anything.
+    /// <c>--roadmap-quick</c>, <c>--network-loop</c>, <c>--roadmap-bench</c> and <c>--self-check</c>
+/// exit non-zero when a self-check fails, so they can be used as a smoke test. Always build
+/// <c>-c Release</c>: a Debug build's unoptimized timings are not comparable with anything.
     /// </para>
     /// <para>
     /// <c>--network-loop</c> is a mode of its own rather than more rows in <c>--roadmap-quick</c>
@@ -49,7 +49,10 @@ namespace Ceras.Benchmarks
                     return NetworkLoopTable.Run(args.Skip(1).ToArray());
 
                 case "--roadmap-bench":
-                    // Everything after the mode is BenchmarkDotNet's own command line.
+                    // The same self-check gate every other measuring mode has: a build that
+                    // round-trips badly produces fast-looking numbers, so it must not be measured
+                    // here either. Everything after the mode is BenchmarkDotNet's own command line.
+                    if (!RunSelfChecks()) return 1;
                     RoadmapBenchmarks.RunBenchmarkDotNet(args.Skip(1).ToArray());
                     return 0;
 
@@ -100,9 +103,10 @@ namespace Ceras.Benchmarks
             Console.WriteLine("                  in-memory duplex: transport, encode, decode, roundtrip and the");
             Console.WriteLine("                  string case, with a B/op column per row.");
             Console.WriteLine("                  Options: --exchanges N (default 200000), --warmup N (20000), --passes N (5).");
-            Console.WriteLine("  --roadmap-bench  The BenchmarkDotNet harness (RobustSaveLoad/NetworkTransient/ColdInit/");
-            Console.WriteLine("                  NetworkLoop). Further arguments go to BenchmarkDotNet, e.g.");
-            Console.WriteLine("                  --filter *Load* --job short, or --filter *NetworkLoop*.");
+            Console.WriteLine("  --roadmap-bench  Self-checks, then the BenchmarkDotNet harness (RobustSaveLoad/");
+            Console.WriteLine("                  NetworkTransient/ColdInit/NetworkLoop). Further arguments go to");
+            Console.WriteLine("                  BenchmarkDotNet, e.g. --filter *Load* --job short, or");
+            Console.WriteLine("                  --filter *NetworkLoop*.");
             Console.WriteLine("  --help           This text.");
             Console.WriteLine();
             Console.WriteLine("All modes: dotnet run --project samples/Ceras.Benchmarks -c Release -- <mode>");
