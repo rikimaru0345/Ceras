@@ -4,6 +4,7 @@
     using System;
     using System.Collections.Generic;
     using System.Diagnostics.CodeAnalysis;
+    using System.Runtime.CompilerServices;
 
     /// <summary>
     /// A really really boring resolver that produces formatters for all the "primitives" like bool, int, float, double, ... 
@@ -88,32 +89,130 @@
             return null;
         }
 
+        /// <summary>
+        /// Writes an enum as its underlying type's own fixed-width value.
+        /// <para>
+        /// The underlying type cannot change for a closed <typeparamref name="T"/>, so it is resolved
+        /// once here and the per-value work is a <c>switch</c> on a small integer rather than a call to
+        /// <see cref="Enum.GetUnderlyingType(Type)"/> and a walk down eight <c>==</c> comparisons, for
+        /// every value serialized. That reflection call was the whole of the old per-value cost.
+        /// </para>
+        /// <para>
+        /// The value is reinterpreted with <see cref="Unsafe.As{TFrom, TTo}(ref TFrom)"/> rather than
+        /// unboxed through <c>(object)</c>. Reinterpreting is exact here because the arm selected is
+        /// the one whose type <em>is</em> the underlying type: the widths match by construction and
+        /// every narrowing the old casts did (<c>(short)(ushort)</c>, <c>(byte)(sbyte)</c>) was already
+        /// bit-preserving, which is what keeps the bytes unchanged.
+        /// </para>
+        /// </summary>
         class EnumFormatter<T> : FormatterBase<T> where T : struct
         {
-            public override void Serialize(global::System.Buffers.IBufferWriter<byte> writer, T value)
+            /// <summary>
+            /// The eight integral encodings, as small integers so the branch below is a jump table. An
+            /// enum cannot declare any other underlying type, which is what makes the <c>default</c> arm
+            /// unreachable; it is a throw rather than silence because a value that reached it would be
+            /// written as nothing at all, and the reader would then desynchronize.
+            /// </summary>
+            enum Underlying
+            {
+                Int32, UInt32, Int64, UInt64, Int16, UInt16, Byte, SByte,
+            }
+
+            static readonly Underlying s_underlying = ResolveUnderlyingType();
+
+            static Underlying ResolveUnderlyingType()
             {
                 var underlying = Enum.GetUnderlyingType(typeof(T));
-                if (underlying == typeof(int)) SerializerBinary.WriteInt32Fixed(writer, (int)(object)value);
-                else if (underlying == typeof(uint)) SerializerBinary.WriteUInt32Fixed(writer, (uint)(object)value);
-                else if (underlying == typeof(long)) SerializerBinary.WriteInt64Fixed(writer, (long)(object)value);
-                else if (underlying == typeof(ulong)) SerializerBinary.WriteInt64Fixed(writer, (long)(ulong)(object)value);
-                else if (underlying == typeof(short)) SerializerBinary.WriteInt16Fixed(writer, (short)(object)value);
-                else if (underlying == typeof(ushort)) SerializerBinary.WriteInt16Fixed(writer, (short)(ushort)(object)value);
-                else if (underlying == typeof(byte)) SerializerBinary.WriteByte(writer, (byte)(object)value);
-                else if (underlying == typeof(sbyte)) SerializerBinary.WriteByte(writer, (byte)(sbyte)(object)value);
+                if (underlying == typeof(int)) return Underlying.Int32;
+                if (underlying == typeof(uint)) return Underlying.UInt32;
+                if (underlying == typeof(long)) return Underlying.Int64;
+                if (underlying == typeof(ulong)) return Underlying.UInt64;
+                if (underlying == typeof(short)) return Underlying.Int16;
+                if (underlying == typeof(ushort)) return Underlying.UInt16;
+                if (underlying == typeof(byte)) return Underlying.Byte;
+                if (underlying == typeof(sbyte)) return Underlying.SByte;
+
+                throw new InvalidOperationException(
+                    $"'{typeof(T)}' has the underlying type '{underlying}', which Ceras has no enum encoding for. " +
+                    "An enum can only be declared over one of the eight integral types; this formatter was closed over a type that is not one.");
+            }
+
+            public override void Serialize(global::System.Buffers.IBufferWriter<byte> writer, T value)
+            {
+                switch (s_underlying)
+                {
+                    // The unsigned 32/16-bit cases reuse the signed writer on purpose: the wire encoding
+                    // is the underlying type's *width* and byte order, and SerializerBinary's signed and
+                    // unsigned writers differ only in the signedness of the value they interpret, so the
+                    // bytes are the same. ulong likewise goes out as WriteInt64Fixed of the same 8 bits.
+                    case Underlying.Int32: SerializerBinary.WriteInt32Fixed(writer, Unsafe.As<T, int>(ref value)); break;
+                    case Underlying.UInt32: SerializerBinary.WriteUInt32Fixed(writer, Unsafe.As<T, uint>(ref value)); break;
+                    case Underlying.Int64: SerializerBinary.WriteInt64Fixed(writer, Unsafe.As<T, long>(ref value)); break;
+                    case Underlying.UInt64: SerializerBinary.WriteInt64Fixed(writer, Unsafe.As<T, long>(ref value)); break;
+                    case Underlying.Int16: SerializerBinary.WriteInt16Fixed(writer, Unsafe.As<T, short>(ref value)); break;
+                    case Underlying.UInt16: SerializerBinary.WriteInt16Fixed(writer, Unsafe.As<T, short>(ref value)); break;
+                    case Underlying.Byte: SerializerBinary.WriteByte(writer, Unsafe.As<T, byte>(ref value)); break;
+                    case Underlying.SByte: SerializerBinary.WriteByte(writer, (byte)Unsafe.As<T, sbyte>(ref value)); break;
+                    default: throw new InvalidOperationException("Unreachable: the underlying type was resolved in the static initializer.");
+                }
             }
 
             public override void Deserialize(ref global::System.Buffers.SequenceReader<byte> reader, ref T value)
             {
-                var underlying = Enum.GetUnderlyingType(typeof(T));
-                if (underlying == typeof(int)) value = (T)(object)SerializerBinary.ReadInt32Fixed(ref reader);
-                else if (underlying == typeof(uint)) value = (T)(object)SerializerBinary.ReadUInt32Fixed(ref reader);
-                else if (underlying == typeof(long)) value = (T)(object)SerializerBinary.ReadInt64Fixed(ref reader);
-                else if (underlying == typeof(ulong)) value = (T)(object)(ulong)SerializerBinary.ReadInt64Fixed(ref reader);
-                else if (underlying == typeof(short)) value = (T)(object)SerializerBinary.ReadInt16Fixed(ref reader);
-                else if (underlying == typeof(ushort)) value = (T)(object)(ushort)SerializerBinary.ReadInt16Fixed(ref reader);
-                else if (underlying == typeof(byte)) value = (T)(object)SerializerBinary.ReadByte(ref reader);
-                else if (underlying == typeof(sbyte)) value = (T)(object)(sbyte)SerializerBinary.ReadByte(ref reader);
+                switch (s_underlying)
+                {
+                    case Underlying.Int32:
+                    {
+                        int v = SerializerBinary.ReadInt32Fixed(ref reader);
+                        value = Unsafe.As<int, T>(ref v);
+                        break;
+                    }
+                    case Underlying.UInt32:
+                    {
+                        uint v = SerializerBinary.ReadUInt32Fixed(ref reader);
+                        value = Unsafe.As<uint, T>(ref v);
+                        break;
+                    }
+                    case Underlying.Int64:
+                    {
+                        long v = SerializerBinary.ReadInt64Fixed(ref reader);
+                        value = Unsafe.As<long, T>(ref v);
+                        break;
+                    }
+                    case Underlying.UInt64:
+                    {
+                        // Read as the signed 64-bit value it was written as and reinterpret the bits, so
+                        // a value above long.MaxValue comes back with its high bit still set.
+                        long v = SerializerBinary.ReadInt64Fixed(ref reader);
+                        value = Unsafe.As<long, T>(ref v);
+                        break;
+                    }
+                    case Underlying.Int16:
+                    {
+                        short v = SerializerBinary.ReadInt16Fixed(ref reader);
+                        value = Unsafe.As<short, T>(ref v);
+                        break;
+                    }
+                    case Underlying.UInt16:
+                    {
+                        short v = SerializerBinary.ReadInt16Fixed(ref reader);
+                        value = Unsafe.As<short, T>(ref v);
+                        break;
+                    }
+                    case Underlying.Byte:
+                    {
+                        byte v = SerializerBinary.ReadByte(ref reader);
+                        value = Unsafe.As<byte, T>(ref v);
+                        break;
+                    }
+                    case Underlying.SByte:
+                    {
+                        sbyte v = (sbyte)SerializerBinary.ReadByte(ref reader);
+                        value = Unsafe.As<sbyte, T>(ref v);
+                        break;
+                    }
+                    default: throw new InvalidOperationException("Unreachable: the underlying type was resolved in the static initializer.");
+                }
             }
         }
 
