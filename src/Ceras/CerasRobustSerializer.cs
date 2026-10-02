@@ -1013,7 +1013,9 @@ namespace Ceras
                 $"Type '{type.FullName}' is not declared in the selected serialization context. " +
                 $"Make it a [CerasContext(\"name\")] root of the context you are using (or reachable from one), " +
                 $"or declare it with [assembly: CerasKnownType<...>], so it is part of that context's generated " +
-                $"manifest; then configure the serializer with UseGeneratedFormatters(name) for that context.");
+                $"manifest; then configure the serializer with UseGeneratedFormatters(name) for that context. " +
+                $"A subtype of a discovered polymorphic type that is declared in another assembly is not discovered " +
+                $"automatically anymore - declare it here with [assembly: CerasKnownType<...>].");
 
         /// <summary>
         /// One schema entry in the shape <see cref="DumpEntry"/> prints. Every collection is

@@ -118,10 +118,21 @@ namespace Ceras.Format
             if (RobustContext.InternTable != null)
             {
                 // We are inside a Robust write context but the type is not registered.
-                throw new Ceras.Exceptions.CerasException(
-                    $"Type '{value.FullName}' appears as a polymorphic value during serialization but " +
-                    $"is not registered in the schema registry. Add [CerasSerializable] to it and call " +
-                    $"UseFormatters(config) before creating the serializer.");
+                // A declaration bug, exactly like the root-type refusal in
+                // CerasRobustSerializer.UndeclaredType, so it is the same exception
+                // family and names the same fixes. Subtypes the old discovery found in
+                // referenced assemblies are the usual way to get here: that discovery
+                // no longer runs, so the type has to be declared in the compilation
+                // that owns the context.
+                throw new Ceras.Exceptions.CerasSchemaException(
+                    $"Type '{value.FullName}' is written through a polymorphic slot (or as a System.Type value), " +
+                    $"but it is not declared in the selected serialization context, so the context's manifest has " +
+                    $"neither a generated formatter nor a schema for it. Make it a [CerasContext(\"name\")] root of " +
+                    $"the context you are using (or a type reachable from one) together with [CerasSerializable], or " +
+                    $"declare it with [assembly: CerasKnownType<...>] (optionally scoped to that context), and select " +
+                    $"the context with UseGeneratedFormatters(name). A subtype declared in another assembly is not " +
+                    $"discovered automatically anymore - declare it in the assembly that owns the context, or serve it " +
+                    $"with TypeConfig.CustomFormatter.");
             }
 
             // Fallback to registry (only if not in a robust context, e.g. normal serialization using this formatter)
