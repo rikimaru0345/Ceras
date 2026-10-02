@@ -104,9 +104,11 @@ namespace Ceras.Benchmarks
             Console.WriteLine("                  string case, with a B/op column per row.");
             Console.WriteLine("                  Options: --exchanges N (default 200000), --warmup N (20000), --passes N (5).");
             Console.WriteLine("  --roadmap-bench  Self-checks, then the BenchmarkDotNet harness (RobustSaveLoad/");
-            Console.WriteLine("                  NetworkTransient/ColdInit/NetworkLoop). Further arguments go to");
-            Console.WriteLine("                  BenchmarkDotNet, e.g. --filter *Load* --job short, or");
-            Console.WriteLine("                  --filter *NetworkLoop*.");
+            Console.WriteLine("                  NetworkTransient/ColdInit/NetworkLoop/SizeSweep/StreamApi/");
+            Console.WriteLine("                  ServerGC). Further arguments go to BenchmarkDotNet, e.g.");
+            Console.WriteLine("                  --filter *Load* --job short, --filter *NetworkLoop*, or");
+            Console.WriteLine("                  --anyCategories Network to run a whole category. See the README");
+            Console.WriteLine("                  for what each category covers.");
             Console.WriteLine("  --help           This text.");
             Console.WriteLine();
             Console.WriteLine("All modes: dotnet run --project samples/Ceras.Benchmarks -c Release -- <mode>");

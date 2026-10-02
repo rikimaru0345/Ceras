@@ -32,12 +32,38 @@ dotnet run --project samples/Ceras.Benchmarks -c Release -- --roadmap-quick
 dotnet run --project samples/Ceras.Benchmarks -c Release -- --network-loop
 
 # The BenchmarkDotNet harness: RobustSaveLoadBenchmarks, NetworkTransientBenchmarks,
-# ColdInitBenchmarks, NetworkLoopBenchmarks.
+# ColdInitBenchmarks, NetworkLoopBenchmarks, SizeSweepBenchmarks, ArraySizeSweepBenchmarks,
+# StreamApiBenchmarks, ServerGcBenchmarks.
 dotnet run --project samples/Ceras.Benchmarks -c Release -- --roadmap-bench
 ```
 
 `--roadmap-bench` forwards any further arguments to BenchmarkDotNet, e.g.
 `--roadmap-bench --filter *Load* --job short`, or `--roadmap-bench --filter *NetworkLoop*`.
+
+Every benchmark class carries a category, so a subset can be selected without a name filter:
+
+| Category | What it selects |
+| --- | --- |
+| `Robust` | every robust save/load row, including the size sweeps |
+| `Interpreter` | only the migration-interpreter row |
+| `Network` | the transient-transport rows, the stream API, the array sweep and the gameplay loop |
+| `Loop` | the gameplay message loop |
+| `ColdInit` | serializer construction and the per-operation-construction pattern |
+| `SizeSweep` | the size sweeps (16 / 256 / 4096 / 65536) — slow, because each size is its own case |
+| `StreamApi` | `WriteToStream` / `ReadFromStream` over a `MemoryStream` |
+| `ServerGC` | the same stream rows under the server GC, opt-in (see below) |
+
+```sh
+# One category, a fast job.
+dotnet run --project samples/Ceras.Benchmarks -c Release -- --roadmap-bench --anyCategories Network --job short
+
+# Names only, no run at all.
+dotnet run --project samples/Ceras.Benchmarks -c Release -- --roadmap-bench --list flat
+```
+
+The server GC is a single opt-in class rather than a job on every class: server GC changes the
+allocation strategy for the whole process, so putting it on every class would double the run time of
+the categories people iterate on to produce one extra table.
 
 `--self-check`, `--roadmap-quick` and `--network-loop` print a pass/fail line per check and exit
 non-zero if any fails, so they double as a smoke test: a measurement of a broken build is worse than
