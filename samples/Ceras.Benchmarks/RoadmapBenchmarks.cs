@@ -180,6 +180,7 @@ namespace Ceras.Benchmarks
                 typeof(ArraySizeSweepBenchmarks),
                 typeof(StreamApiBenchmarks),
                 typeof(ServerGcBenchmarks),
+                typeof(EmitterChoiceBenchmarks),
             }).Run(args);
         }
 
