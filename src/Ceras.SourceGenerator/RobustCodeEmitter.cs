@@ -98,25 +98,7 @@ namespace Ceras.SourceGenerator {
 				sb.AppendLine($"            global::Ceras.SerializerBinary.{writeMethod}(writer, ({underlyingFqn})value);");
 			}
 			else {
-				// [OnBeforeSerialize] runs before the first member is read, so whatever it writes into the
-				// object is what ends up in the stream; [OnAfterSerialize] runs after the last member has
-				// been written, so it can observe (or finish) the state the writer just captured. This
-				// matches the reflection fallback's Serialize, which brackets the same member loop.
-				if (beforeSerialize != null) {
-					sb.AppendLine($"            {accessors.CallbackCallExpression(beforeSerialize, "value", CallbackArgument(beforeSerialize, "_ceras"))};");
-				}
-
-				var serializeMembers = members;
-				BatchedMemberEmitter.EmitWrites(
-					sb,
-					serializeMembers,
-					m => accessors.MemberReadExpression(m, "value"),
-					m => MakeFormatterFieldName(m.Type),
-					"            ");
-
-				if (afterSerialize != null) {
-					sb.AppendLine($"            {accessors.CallbackCallExpression(afterSerialize, "value", CallbackArgument(afterSerialize, "_ceras"))};");
-				}
+				MemberCodeEmitter.EmitSerializeBody(sb, accessors, members, beforeSerialize, afterSerialize);
 			}
 			sb.AppendLine("        }");
 			sb.AppendLine();

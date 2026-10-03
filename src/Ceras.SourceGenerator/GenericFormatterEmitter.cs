@@ -85,18 +85,8 @@ namespace Ceras.SourceGenerator
             // --- Serialize ---
             sb.AppendLine($"        public override void Serialize(global::System.Buffers.IBufferWriter<byte> writer, {typeFqn} value)");
             sb.AppendLine("        {");
-            // Same bracketing as RobustCodeEmitter: [OnBeforeSerialize] before the first member read,
-            // [OnAfterSerialize] after the last member write.
-            if (beforeSerialize != null)
-                sb.AppendLine($"            {accessors.CallbackCallExpression(beforeSerialize, "value", RobustCodeEmitter.CallbackArgument(beforeSerialize, "_ceras"))};");
-            BatchedMemberEmitter.EmitWrites(
-                sb,
-                members,
-                m => accessors.MemberReadExpression(m, "value"),
-                m => MakeFormatterFieldName(m.Type),
-                "            ");
-            if (afterSerialize != null)
-                sb.AppendLine($"            {accessors.CallbackCallExpression(afterSerialize, "value", RobustCodeEmitter.CallbackArgument(afterSerialize, "_ceras"))};");
+            // Same body as the robust emitter, from MemberCodeEmitter — see there for why.
+            MemberCodeEmitter.EmitSerializeBody(sb, accessors, members, beforeSerialize, afterSerialize);
             sb.AppendLine("        }");
             sb.AppendLine();
 
