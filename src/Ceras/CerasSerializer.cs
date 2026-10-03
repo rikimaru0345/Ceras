@@ -12,6 +12,7 @@ namespace Ceras
 {
 	using System;
 	using System.Diagnostics.CodeAnalysis;
+	using System.Runtime.ExceptionServices;
 	using System.Buffers;
 	using System.Collections.Generic;
 	using System.Linq;
@@ -592,7 +593,7 @@ namespace Ceras
 			var f = Ceras.Helpers.Instantiator.Create(formatterType, new object[] { this, true });
 			var initMethod = formatterType.GetMethod("Initialize", BindingFlags.Instance | BindingFlags.NonPublic);
 			if (initMethod != null)
-				initMethod.Invoke(f, null);
+				InvokeInitialize(f, initMethod);
 
 			// Both lookups are over our own type by name, so neither can miss.
 			var createDelegates = typeof(CerasSerializer).GetMethod(nameof(CreateStaticDelegates), BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(meta.Type);
@@ -1032,7 +1033,7 @@ namespace Ceras
 			var formatterType = formatter.GetType();
 			var initMethod = formatterType.GetMethod("Initialize", BindingFlags.Instance | BindingFlags.NonPublic);
 			if (initMethod != null)
-				initMethod.Invoke(formatter, null);
+				InvokeInitialize(formatter, initMethod);
 
 			var itf = ReflectionHelper.FindClosedType(formatterType, typeof(IFormatter<>));
 			Type? targetType = itf?.GetGenericArguments()[0];
@@ -1090,6 +1091,38 @@ namespace Ceras
 				}
 			}
 			void SafeInject(object f, FieldInfo field, object value) { var ev = field.GetValue(f); if (ev == null) field.SetValue(f, value); else if (!ReferenceEquals(ev, value)) throw new InvalidOperationException("Injection conflict"); }
+		}
+
+		/// <summary>
+		/// Invokes a formatter's <c>Initialize</c> and delivers a Ceras refusal raised
+		/// inside it as itself. <c>MethodInfo.Invoke</c> wraps everything the invoked
+		/// method throws in a <see cref="TargetInvocationException"/>, and
+		/// <c>Initialize</c> is where a formatter resolves its member formatters -
+		/// <see cref="Formatters.ReflectionFallbackFormatter{T}"/> resolves all of them
+		/// there - so a refusal from member resolution (a banned member shape, a fixed
+		/// buffer, a refused schema selection) would otherwise reach the caller inside
+		/// the invocation wrapper rather than as the typed exception it is. This is the
+		/// same unwrapping <see cref="Helpers.Instantiator.Create"/> performs for a
+		/// formatter's constructor, for the same reason: a caller catching
+		/// <see cref="Exceptions.CerasException"/> has to be able to reach the refusal.
+		/// <para>
+		/// <see cref="ExceptionDispatchInfo.Capture(Exception)"/> and not
+		/// <c>throw inner</c>: the refusal's own stack - the member, the type and the
+		/// resolution that led to it - is the diagnosis, and rethrowing an exception
+		/// object with a plain <c>throw</c> restarts its trace at this frame.
+		/// </para>
+		/// </summary>
+		void InvokeInitialize(object formatter, MethodInfo initMethod)
+		{
+			try
+			{
+				initMethod.Invoke(formatter, null);
+			}
+			catch (TargetInvocationException wrapped) when (wrapped.InnerException is Exceptions.CerasException refusal)
+			{
+				ExceptionDispatchInfo.Capture(refusal).Throw();
+				throw;   // unreachable: Capture(..).Throw() always throws. Here to satisfy the compiler.
+			}
 		}
 
 		public string GenerateSerializationDebugReport(Type type) { if (IsPrimitiveType(type)) return type.FullName + " is primitive"; var tc = Config.GetTypeConfigForClosedType(type, false); var inc = tc._allMembers.Where(m => m.ComputeFinalInclusionFast()).ToArray(); var exc = tc._allMembers.Where(m => !m.ComputeFinalInclusionFast()).ToArray(); string r = $"Schema report for {type.FriendlyName()}:\nSerialized:\n" + string.Join("\n", inc.Select(m => $"[{m.Member.Name}] {m.ComputeFinalInclusion().Reason}")) + "\nExcluded:\n" + string.Join("\n", exc.Select(m => $"[{m.Member.Name}] {m.ComputeFinalInclusion().Reason}")); return r; }

@@ -26,7 +26,15 @@ namespace Ceras.Formatters
     {
         readonly CerasSerializer _ceras;
         readonly bool _isStatic;
+        // The member layout this formatter writes, in the order it writes it. The array
+        // is allocated in the constructor (its length is a fact about the type alone)
+        // and filled by Initialize() - see the remark there for why the resolution of
+        // the member formatters is not done here.
         readonly (MemberInfo member, IFormatter formatter, bool isMonomorphic)[] _members;
+        // The same layout as the schema sees it, kept so Initialize() resolves exactly
+        // the members the constructor sized the array for. The schema is immutable once
+        // built, so holding it is holding a fact, not a dependency.
+        readonly List<SchemaMember> _schemaMembers;
         // A type that declares none of the four callback attributes has no method to invoke, so all
         // four stay null; InvokeCallback checks for that before doing anything.
         readonly MethodInfo? _onBeforeSerialize, _onAfterSerialize, _onBeforeDeserialize, _onAfterDeserialize;
@@ -77,44 +85,8 @@ namespace Ceras.Formatters
                 throw FixedBufferGuard.Reject(type, fixedBuffers, isStatic);
 
             _members = new (MemberInfo member, IFormatter formatter, bool isMonomorphic)[schema.Members.Count];
-            for (int i = 0; i < schema.Members.Count; i++)
-            {
-                var m = schema.Members[i];
-                
-                // Verify static/instance match
-                bool memberIsStatic = m.Member is FieldInfo fi ? fi.IsStatic : ((PropertyInfo)m.Member).GetAccessors(true)[0].IsStatic;
-                if (memberIsStatic != isStatic)
-                    throw new InvalidOperationException($"Member '{m.Member.Name}' static state does not match formatter's static mode.");
-
-                // Monomorphic members (value types, sealed classes) skip ReferenceFormatter markers in generated code.
-                // We must match this behavior for byte identity.
-                //
-                // "Skip the marker" is not the same as "skip the reference formatter", and for a
-                // *sealed reference* type it makes all the difference. The generated formatter binds
-                // ReferenceFormatter_KnownSealedType<T> for such a member - no type id, but still the
-                // null / new-value marker - and that is the only thing that can represent a null
-                // member. The specific formatter has no such concept: given null it tries to read
-                // the members off a null instance, and FieldInfo.GetValue(null) throws
-                // TargetException("Non-static field requires a target"). So a null sealed member
-                // could not be serialized at all, and a non-null one was written without the marker
-                // the reader expects.
-                //
-                // For a value type the two are the same object anyway: GetReferenceFormatter
-                // delegates straight to GetSpecificFormatter when the type is a value type, so the
-                // value-type branch below is not a shortcut, it is the identical formatter.
-                _ceras.PushContext(type, m.Member);
-                try
-                {
-                    var formatter = m.IsMonomorphic && m.MemberType.IsValueType
-                        ? _ceras.GetSpecificFormatter(m.MemberType)
-                        : _ceras.GetReferenceFormatterRequired(m.MemberType);
-                    _members[i] = (m.Member, formatter, m.IsMonomorphic);
-                }
-                finally
-                {
-                    _ceras.PopContext();
-                }
-            }
+            _schemaMembers = schema.Members;
+            // The member formatters are deliberately NOT resolved here: see Initialize().
 
             _onBeforeSerialize = GetMethodByAttribute(type, typeof(OnBeforeSerializeAttribute));
             _onAfterSerialize = GetMethodByAttribute(type, typeof(OnAfterSerializeAttribute));
@@ -234,9 +206,72 @@ namespace Ceras.Formatters
             InvokeCallback(_onAfterDeserialize, value);
         }
 
+        /// <summary>
+        /// Resolves the formatter of every member. This is the whole reason the
+        /// member formatters are not resolved in the constructor: CerasSerializer
+        /// invokes this from <see cref="CerasSerializer.PrepareFormatter"/> after
+        /// the formatter has been cached as its type's specific formatter (and
+        /// <see cref="CerasSerializer.PrepareStaticSerializationDispatchers"/>
+        /// invokes it directly, in the same position after its own construction of
+        /// the static formatter), and that ordering is what makes a self- or
+        /// mutually-recursive type work. A member whose type is the type being
+        /// built reaches that cached formatter instead of building this one again;
+        /// resolved from the constructor, which runs *before* anything is cached,
+        /// the lookup re-entered construction from the top and recursed until the
+        /// stack overflowed (a sealed self-typed member goes
+        /// ReflectionFallbackFormatter&lt;T&gt;.ctor -&gt; GetReferenceFormatterRequired(T)
+        /// -&gt; ReferenceFormatter_KnownSealedType&lt;T&gt;.ctor -&gt; GetSpecificFormatter(T)
+        /// -&gt; this ctor, forever). The generated formatters resolve their member
+        /// formatters the same way - after the cache write, in PrepareFormatter's
+        /// injection - which is why they never had this cycle.
+        /// <para>
+        /// A refusal raised here is handled like one from a generated formatter's
+        /// preparation: <see cref="CerasSerializer.PrepareAndCache"/> clears the
+        /// cache entry on the way out and rethrows, so a build that failed leaves
+        /// nothing half-published.
+        /// </para>
+        /// </summary>
         protected override void Initialize()
         {
-            // This method is called by CerasSerializer via reflection after all dependencies are injected.
+            var type = typeof(T);
+            for (int i = 0; i < _schemaMembers.Count; i++)
+            {
+                var m = _schemaMembers[i];
+
+                // Verify static/instance match
+                bool memberIsStatic = m.Member is FieldInfo fi ? fi.IsStatic : ((PropertyInfo)m.Member).GetAccessors(true)[0].IsStatic;
+                if (memberIsStatic != _isStatic)
+                    throw new InvalidOperationException($"Member '{m.Member.Name}' static state does not match formatter's static mode.");
+
+                // Monomorphic members (value types, sealed classes) skip ReferenceFormatter markers in generated code.
+                // We must match this behavior for byte identity.
+                //
+                // "Skip the marker" is not the same as "skip the reference formatter", and for a
+                // *sealed reference* type it makes all the difference. The generated formatter binds
+                // ReferenceFormatter_KnownSealedType<T> for such a member - no type id, but still the
+                // null / new-value marker - and that is the only thing that can represent a null
+                // member. The specific formatter has no such concept: given null it tries to read
+                // the members off a null instance, and FieldInfo.GetValue(null) throws
+                // TargetException("Non-static field requires a target"). So a null sealed member
+                // could not be serialized at all, and a non-null one was written without the marker
+                // the reader expects.
+                //
+                // For a value type the two are the same object anyway: GetReferenceFormatter
+                // delegates straight to GetSpecificFormatter when the type is a value type, so the
+                // value-type branch below is not a shortcut, it is the identical formatter.
+                _ceras.PushContext(type, m.Member);
+                try
+                {
+                    var formatter = m.IsMonomorphic && m.MemberType.IsValueType
+                        ? _ceras.GetSpecificFormatter(m.MemberType)
+                        : _ceras.GetReferenceFormatterRequired(m.MemberType);
+                    _members[i] = (m.Member, formatter, m.IsMonomorphic);
+                }
+                finally
+                {
+                    _ceras.PopContext();
+                }
+            }
         }
 
         internal override void DeserializeToMember(ref SequenceReader<byte> reader, object container, MemberInfo member)
