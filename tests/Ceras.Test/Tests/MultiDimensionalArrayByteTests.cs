@@ -169,6 +169,34 @@ namespace Ceras.Test.MultiDimensionalArrayBytes
                 }
         }
 
+        [Fact]
+        public void Rank2_Reference_Array_Preserves_Shared_Instances_And_Null_Slots()
+        {
+            // Distinct values alone cannot detect a reader which assigns a new object
+            // for every slot. Span-based element assignment must keep the instance
+            // returned by ReferenceFormatter, including aliases and nulls, just as
+            // the old Array.SetValue loop did. Exercise the public operation boundary
+            // as well as the formatter directly: the array root consumes a reference
+            // id only in the former, so the shared element's back-reference differs.
+            var shared = new MdPoint { X = 42, Label = "shared" };
+            var distinct = new MdPoint { X = 42, Label = "shared" };
+            var source = new MdPoint[2, 2] { { shared, null }, { distinct, shared } };
+
+            var direct = (MdPoint[,])Load<MdPoint>(Save<MdPoint>(source));
+            var throughApi = Serializer().Deserialize<MdPoint[,]>(Serializer().Serialize(source));
+            foreach (var clone in new[] { direct, throughApi })
+            {
+                Assert.Same(clone[0, 0], clone[1, 1]);
+                Assert.NotSame(clone[0, 0], clone[1, 0]);
+                Assert.NotSame(shared, clone[0, 0]);
+                Assert.Null(clone[0, 1]);
+                Assert.Equal(42, clone[0, 0].X);
+                Assert.Equal("shared", clone[0, 0].Label);
+                Assert.Equal(42, clone[1, 0].X);
+                Assert.Equal("shared", clone[1, 0].Label);
+            }
+        }
+
         /// <summary>
         /// A zero-length dimension is where "the elements are contiguous" and "there are no elements" have
         /// to agree: the walk must not read or write anything past the header, which is exactly what a
