@@ -37,6 +37,8 @@ using Ceras.Generated;
 [assembly: CerasKnownType<Ceras.Test.EmitterParity.GenericCallbackOrder<int>>(Ceras.Test.EmitterParity.Ctx.Name)]
 [assembly: CerasKnownType<Ceras.Test.EmitterParity.GenericReuse<int>>(Ceras.Test.EmitterParity.Ctx.Name)]
 [assembly: CerasKnownType<Ceras.Test.EmitterParity.GenericReadonly<int>>(Ceras.Test.EmitterParity.Ctx.Name)]
+[assembly: CerasKnownType<Ceras.Test.EmitterParity.GenericInitOnly<int>>(Ceras.Test.EmitterParity.Ctx.Name)]
+[assembly: CerasKnownType<Ceras.Test.EmitterParity.GenericPreviousNameCtor<int>>(Ceras.Test.EmitterParity.Ctx.Name)]
 
 namespace Ceras.Test.EmitterParity
 {
@@ -215,6 +217,83 @@ namespace Ceras.Test.EmitterParity
         }
     }
 
+    // An init-only auto-property. It reaches the emitter as its backing field exactly like a
+    // get-only one (the write-back is a ref accessor on <X>k__BackingField, never `value.X =`,
+    // which the C# `init` accessor would reject outside the declaring type) — so this pins that
+    // the two stay that way on both emitters.
+
+    [CerasContext(Ctx.Name)]
+    [CerasSerializable]
+    public class PlainInitOnly
+    {
+        [Exclude] public int Doubled;
+
+        public int X { get; init; }
+
+        [CerasConstructor]
+        public PlainInitOnly(int x = 0)
+        {
+            X = x;
+            Doubled = x * 2;
+        }
+    }
+
+    [CerasContext(Ctx.Name)]
+    [CerasSerializable]
+    public class GenericInitOnly<T>
+    {
+        [Exclude] public int Doubled;
+
+        public int X { get; init; }
+
+        public T Extra;
+
+        [CerasConstructor]
+        public GenericInitOnly(int x = 0)
+        {
+            X = x;
+            Doubled = x * 2;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // 7. [PreviousName] aliases are deliberately NOT part of constructor matching.
+    //
+    // An alias exists so a file written under an older wire name still finds its member; a
+    // constructor parameter, by contrast, is spelled in *current* source. Resolving a parameter
+    // against an old wire name would mean the argument depends on which name the file happened to
+    // use, and would differ between a current save and a migrated one. This pins that the two
+    // concerns stay separate, on both emitters and both readers.
+    // ---------------------------------------------------------------------------------
+
+    [CerasContext(Ctx.Name)]
+    [CerasSerializable]
+    public class PlainPreviousNameCtor
+    {
+        [Exclude] public int Doubled;
+
+        [PreviousName("legacy_x")]
+        public int X { get; set; }
+
+        [CerasConstructor]
+        public PlainPreviousNameCtor(int legacy_x = 0) => Doubled = legacy_x * 2;
+    }
+
+    [CerasContext(Ctx.Name)]
+    [CerasSerializable]
+    public class GenericPreviousNameCtor<T>
+    {
+        [Exclude] public int Doubled;
+
+        [PreviousName("legacy_x")]
+        public int X { get; set; }
+
+        public T Extra;
+
+        [CerasConstructor]
+        public GenericPreviousNameCtor(int legacy_x = 0) => Doubled = legacy_x * 2;
+    }
+
     public class EmitterParityTests : TestBase
     {
         static CerasRobustSerializer Generated() => new CerasRobustSerializer(c => c.UseGeneratedFormatters(Ctx.Name));
@@ -275,12 +354,21 @@ namespace Ceras.Test.EmitterParity
             Generated().Load<PlainCallbackOrder>(plainBytes, 1);
             Assert.Equal(plainDeserialize, CallbackLog.Entries);
 
+            // the interpreter must bracket the read the same way
+            CallbackLog.Reset();
+            Generated().Load<PlainCallbackOrder>(SlowPath(plainBytes), 1);
+            Assert.Equal(plainDeserialize, CallbackLog.Entries);
+
             CallbackLog.Reset();
             Generated().Save(new GenericCallbackOrder<int> { Value = 1, Extra = 2 }, 1);
             Assert.Equal(genericSerialize, CallbackLog.Entries);
 
             CallbackLog.Reset();
             Generated().Load<GenericCallbackOrder<int>>(gBytes, 1);
+            Assert.Equal(genericDeserialize, CallbackLog.Entries);
+
+            CallbackLog.Reset();
+            Generated().Load<GenericCallbackOrder<int>>(SlowPath(gBytes), 1);
             Assert.Equal(genericDeserialize, CallbackLog.Entries);
         }
 
@@ -291,6 +379,7 @@ namespace Ceras.Test.EmitterParity
         {
             var bytes = Generated().Save(new PlainReuse { Items = new List<int> { 1, 2 }, Name = "saved" }, 1);
 
+            // generated reader
             var keep = new List<int> { 9 };
             var existing = new PlainReuse { Items = keep, Name = "stale" };
             Generated().Load(ref existing, bytes, 1);
@@ -298,7 +387,16 @@ namespace Ceras.Test.EmitterParity
             Assert.Equal(new[] { 1, 2 }, existing.Items);
             Assert.Equal("saved", existing.Name);
 
+            // migration interpreter, same bytes
+            var keepSlow = new List<int> { 9 };
+            var existingSlow = new PlainReuse { Items = keepSlow, Name = "stale" };
+            Generated().Load(ref existingSlow, SlowPath(bytes), 1);
+            Assert.Same(keepSlow, existingSlow.Items);
+            Assert.Equal(new[] { 1, 2 }, existingSlow.Items);
+            Assert.Equal("saved", existingSlow.Name);
+
             var gBytes = Generated().Save(new GenericReuse<int> { Items = new List<int> { 1, 2 }, Name = "saved", Extra = 4 }, 1);
+
             var gKeep = new List<int> { 9 };
             var gExisting = new GenericReuse<int> { Items = gKeep, Name = "stale", Extra = 0 };
             Generated().Load(ref gExisting, gBytes, 1);
@@ -306,6 +404,14 @@ namespace Ceras.Test.EmitterParity
             Assert.Equal(new[] { 1, 2 }, gExisting.Items);
             Assert.Equal("saved", gExisting.Name);
             Assert.Equal(4, gExisting.Extra);
+
+            var gKeepSlow = new List<int> { 9 };
+            var gExistingSlow = new GenericReuse<int> { Items = gKeepSlow, Name = "stale", Extra = 0 };
+            Generated().Load(ref gExistingSlow, SlowPath(gBytes), 1);
+            Assert.Same(gKeepSlow, gExistingSlow.Items);
+            Assert.Equal(new[] { 1, 2 }, gExistingSlow.Items);
+            Assert.Equal("saved", gExistingSlow.Name);
+            Assert.Equal(4, gExistingSlow.Extra);
         }
 
         // --- 5. readonly members --------------------------------------------------------------
@@ -324,6 +430,47 @@ namespace Ceras.Test.EmitterParity
             Assert.Equal(42, Generated().Load<GenericReadonly<int>>(gBytes, 1).Doubled);
             AssertAllAgree(() => Generated().Load<GenericReadonly<int>>(gBytes, 1),
                 () => Generated().Load<GenericReadonly<int>>(SlowPath(gBytes), 1));
+        }
+
+        // --- 6. init-only members ---------------------------------------------------------------
+
+        [Fact]
+        public void InitOnlyMember_IsRestored_OnBothEmitters()
+        {
+            var bytes = Generated().Save(new PlainInitOnly { X = 21 }, 1);
+            Assert.Equal(21, Generated().Load<PlainInitOnly>(bytes, 1).X);
+            Assert.Equal(42, Generated().Load<PlainInitOnly>(bytes, 1).Doubled);
+            AssertAllAgree(() => Generated().Load<PlainInitOnly>(bytes, 1),
+                () => Generated().Load<PlainInitOnly>(SlowPath(bytes), 1));
+
+            var gBytes = Generated().Save(new GenericInitOnly<int> { X = 21, Extra = 7 }, 1);
+            Assert.Equal(21, Generated().Load<GenericInitOnly<int>>(gBytes, 1).X);
+            Assert.Equal(42, Generated().Load<GenericInitOnly<int>>(gBytes, 1).Doubled);
+            AssertAllAgree(() => Generated().Load<GenericInitOnly<int>>(gBytes, 1),
+                () => Generated().Load<GenericInitOnly<int>>(SlowPath(gBytes), 1));
+        }
+
+        // --- 7. aliases are not constructor matching -------------------------------------------
+
+        [Fact]
+        public void PreviousName_IsNotUsed_ForConstructorMatching()
+        {
+            // `legacy_x` is an old *wire* name, not a member name or the current stable name, so
+            // nothing matches the parameter and every reader hands the constructor its declared
+            // default. The value still round-trips: X is written back from its own local.
+            var bytes = Generated().Save(new PlainPreviousNameCtor { X = 21 }, 1);
+            var plain = Generated().Load<PlainPreviousNameCtor>(bytes, 1);
+            Assert.Equal(21, plain.X);
+            Assert.Equal(0, plain.Doubled);
+            AssertAllAgree(() => Generated().Load<PlainPreviousNameCtor>(bytes, 1),
+                () => Generated().Load<PlainPreviousNameCtor>(SlowPath(bytes), 1));
+
+            var gBytes = Generated().Save(new GenericPreviousNameCtor<int> { X = 21, Extra = 8 }, 1);
+            var generic = Generated().Load<GenericPreviousNameCtor<int>>(gBytes, 1);
+            Assert.Equal(21, generic.X);
+            Assert.Equal(0, generic.Doubled);
+            AssertAllAgree(() => Generated().Load<GenericPreviousNameCtor<int>>(gBytes, 1),
+                () => Generated().Load<GenericPreviousNameCtor<int>>(SlowPath(gBytes), 1));
         }
 
         // --- helpers --------------------------------------------------------------------------
@@ -352,6 +499,10 @@ namespace Ceras.Test.EmitterParity
             GenericInheritedCtor<int> x => $"{x.Health}/{x.Doubled}/{x.Extra}",
             PlainReadonly x => $"{x.X}/{x.Doubled}",
             GenericReadonly<int> x => $"{x.X}/{x.Doubled}/{x.Extra}",
+            PlainInitOnly x => $"{x.X}/{x.Doubled}",
+            GenericInitOnly<int> x => $"{x.X}/{x.Doubled}/{x.Extra}",
+            PlainPreviousNameCtor x => $"{x.X}/{x.Doubled}",
+            GenericPreviousNameCtor<int> x => $"{x.X}/{x.Doubled}/{x.Extra}",
             _ => throw new InvalidOperationException("no projection for " + o.GetType()),
         };
     }
