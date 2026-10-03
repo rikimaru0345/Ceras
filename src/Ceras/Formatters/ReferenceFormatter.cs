@@ -10,7 +10,24 @@ namespace Ceras.Formatters {
 	using System.Runtime.CompilerServices;
 	using System.Reflection;
 
-	public sealed class ReferenceFormatter<T> : IFormatter<T>
+	/// <summary>
+	/// Implemented by a formatter that caches a per-runtime-type entry of its own while it runs, so
+	/// that a failed preparation can unpublish one it published in flight.
+	/// <para>
+	/// Only the rollback reaches this. The entries <see cref="ReferenceFormatter{T}"/> holds are
+	/// built by a write or a read, never by a preparation - Ceras's own preparation resolves
+	/// formatters and injects them, and does neither - so the case this exists for is a formatter of
+	/// the caller's own that serializes from <c>Initialize</c>: the dispatch it builds there would
+	/// capture a specific formatter that is still being prepared, and would then outlive a refusal
+	/// that undoes everything else.
+	/// </para>
+	/// </summary>
+	internal interface IDispatcherEntryCache
+	{
+		void ForgetDispatcherEntry(Type runtimeType);
+	}
+
+	public sealed class ReferenceFormatter<T> : IFormatter<T>, IDispatcherEntryCache
 	where T : class {
 		const int Null = Protocol.RefNull;
 		const int NewValue = Protocol.RefNewValue;
@@ -220,9 +237,19 @@ namespace Ceras.Formatters {
 				: typeConfig.TypeConstruction.GetRefFormatterConstructor();
 
 			// Every field above is assigned; only now is this a dispatcher rather than a shell.
+			_ceras.RecordDispatcherEntry(this, type);
 			entry = built;
 			return built;
 		}
+
+		/// <summary>
+		/// Drops a published dispatcher, so the next write builds it again. Removal and "set the
+		/// value to null" are the same thing to <see cref="GetOrCreateEntry"/>, which is the only
+		/// reader; removal is said because it is what actually happened - the entry never existed
+		/// before the preparation that is being unwound, and leaving a null behind would grow the
+		/// dictionary with keys whose value means "not built yet".
+		/// </summary>
+		void IDispatcherEntryCache.ForgetDispatcherEntry(Type runtimeType) => _dispatchers.Remove(runtimeType);
 
 		
 		// The dependency is stated on this method because it is the only place

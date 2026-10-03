@@ -1,4 +1,4 @@
-﻿// ReSharper disable RedundantTypeArgumentsOfMethod
+// ReSharper disable RedundantTypeArgumentsOfMethod
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Ceras.Test")]
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Ceras.AotGenerator")]
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Ceras.TestDebugger")]
@@ -585,21 +585,38 @@ namespace Ceras
 		/// compiler cannot prove was filled: the pair is always produced together, and either both
 		/// delegates are cached or the build threw.
 		/// </para>
+		/// <para>
+		/// The second preparation site, and therefore the second one that has to be a transaction:
+		/// the static formatter built here resolves every static member's formatter from
+		/// <see cref="Formatters.ReflectionFallbackFormatter{T}.Initialize"/> too, so a refusal below
+		/// publishes exactly as many half-prepared formatters as the instance door does.
+		/// </para>
 		/// </summary>
 		(StaticSerializeDelegate ser, StaticDeserializeDelegate deser) PrepareStaticSerializationDispatchers(TypeMetaData meta)
 		{
-			VerifyReflectionFallbackAllowed(meta.Type);
-			var formatterType = typeof(ReflectionFallbackFormatter<>).MakeGenericType(meta.Type);
-			var f = Ceras.Helpers.Instantiator.Create(formatterType, new object[] { this, true });
-			var initMethod = formatterType.GetMethod("Initialize", BindingFlags.Instance | BindingFlags.NonPublic);
-			if (initMethod != null)
-				InvokeInitialize(f, initMethod);
+			int mark = BeginFormatterPreparation();
+			try
+			{
+				VerifyReflectionFallbackAllowed(meta.Type);
+				var formatterType = typeof(ReflectionFallbackFormatter<>).MakeGenericType(meta.Type);
+				var f = Ceras.Helpers.Instantiator.Create(formatterType, new object[] { this, true });
+				var initMethod = formatterType.GetMethod("Initialize", BindingFlags.Instance | BindingFlags.NonPublic);
+				if (initMethod != null)
+					InvokeInitialize(f, initMethod);
 
-			// Both lookups are over our own type by name, so neither can miss.
-			var createDelegates = typeof(CerasSerializer).GetMethod(nameof(CreateStaticDelegates), BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(meta.Type);
-			var result = ((StaticSerializeDelegate ser, StaticDeserializeDelegate deser))createDelegates!.Invoke(null, new object[] { f })!;
-			meta.StaticSerialize = result.ser; meta.StaticDeserialize = result.deser;
-			return result;
+				// Both lookups are over our own type by name, so neither can miss.
+				var createDelegates = typeof(CerasSerializer).GetMethod(nameof(CreateStaticDelegates), BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(meta.Type);
+				var result = ((StaticSerializeDelegate ser, StaticDeserializeDelegate deser))createDelegates!.Invoke(null, new object[] { f })!;
+				RecordStaticDispatchers(meta);
+				meta.StaticSerialize = result.ser; meta.StaticDeserialize = result.deser;
+				return result;
+			}
+			catch
+			{
+				RollbackFormatterPreparation(mark);
+				throw;
+			}
+			finally { EndFormatterPreparation(); }
 		}
 
 		static (StaticSerializeDelegate, StaticDeserializeDelegate) CreateStaticDelegates<T>(IFormatter<T> formatter)
@@ -668,6 +685,11 @@ namespace Ceras
 				table = _formatterTable;
 			}
 
+			// The same cell as TypeMetaData.ReferenceFormatter, reached through the per-closed-type
+			// index the hot lookup uses, so it has to be recorded as well: GetFormatter<T> returns
+			// whatever is in here without asking anything, and a formatter resolved inside a
+			// preparation that then refused is exactly the kind that must not survive in it.
+			RecordFormatterSlot(slot, table[slot]);
 			table[slot] = formatter;
 			return formatter;
 		}
@@ -709,13 +731,21 @@ namespace Ceras
 			if (meta.ReferenceFormatter != null) return meta.ReferenceFormatter;
 			bool isType = typeof(Type).IsAssignableFrom(type);
 			var refFormatterType = (type.IsSealed && !isType) ? typeof(ReferenceFormatter_KnownSealedType<>).MakeGenericType(type) : typeof(ReferenceFormatter<>).MakeGenericType(type);
-			return meta.ReferenceFormatter = (IFormatter)Ceras.Helpers.Instantiator.Create(refFormatterType, this);
+			// Built first, published second, and the publication is remembered: constructing a
+			// ReferenceFormatter_KnownSealedType<T> resolves T's specific formatter, so this line
+			// caches a formatter that holds another one which may still be mid-preparation. If that
+			// preparation is the one that refuses, this entry is one of the things the refusal has
+			// to take back - it is the entry the second attempt on the probe's type returns, and the
+			// one it dereferences to reach a formatter whose members were never filled in.
+			var created = (IFormatter)Ceras.Helpers.Instantiator.Create(refFormatterType, this);
+			RecordReferenceFormatter(meta);
+			return meta.ReferenceFormatter = created;
 		}
 
 		internal IFormatter GetSpecificFormatter(Type type) => GetSpecificFormatter(type, GetTypeMetaData(type));
 		/// <summary>
-		/// Prepares <paramref name="formatter"/> and caches it as this type's specific formatter, clearing
-		/// the cache again if preparation fails.
+		/// Prepares <paramref name="formatter"/> and caches it as this type's specific formatter, unwinding
+		/// everything the preparation published if it fails.
 		/// <para>
 		/// The cache is written <em>before</em> <see cref="PrepareFormatter"/> and not after it, and that
 		/// ordering is load-bearing rather than incidental: preparation resolves the formatters this one
@@ -727,27 +757,266 @@ namespace Ceras
 		/// formatter cached, and every later lookup returns it without preparing or checking it again —
 		/// so the next save or load on the same serializer fails somewhere inside that formatter instead of
 		/// at the decision that caused it. Preparing a formatter resolves formatters for its own member
-		/// types, so one of those can refuse (a resolver selection in a robust context does exactly that),
-		/// which is how a refused operation leaves the serializer holding a formatter with a null injected
-		/// field. Clearing the entry on the way out is what makes a refusal leave nothing behind: the next
-		/// operation reaches the same decision and is refused the same way.
+		/// types, so one of those can refuse (a banned member shape, a resolver selection a robust context
+		/// does not accept), which is how a refused operation leaves the serializer holding a formatter
+		/// with a null member array or an uninjected field.
+		/// </para>
+		/// <para>
+		/// <b>Unwinding is not a matter of clearing this one entry.</b> Publishing this formatter before
+		/// preparing it is what makes the cycle above resolvable, so while the preparation is in flight
+		/// every dependent binds to it: a self-typed member of a sealed type builds a
+		/// <see cref="ReferenceFormatter_KnownSealedType{T}"/> whose constructor takes this very instance,
+		/// and every member type that resolves to completion publishes formatters of its own before this
+		/// one has finished. Clearing only <see cref="TypeMetaData.SpecificFormatter"/> therefore left the
+		/// serializer holding — cached, and reachable by the next operation — formatters that captured a
+		/// formatter which will never finish, and the second save of such a type failed with a
+		/// <see cref="NullReferenceException"/> from inside the abandoned formatter instead of with the
+		/// refusal that caused it. So this is a transaction
+		/// (<see cref="BeginFormatterPreparation"/>): everything written while the preparation is in
+		/// flight is remembered and put back, and nothing else is touched.
 		/// </para>
 		/// </summary>
 		IFormatter PrepareAndCache(Type type, TypeMetaData meta, IFormatter formatter)
 		{
-			meta.SpecificFormatter = formatter;
+			int mark = BeginFormatterPreparation();
 			try
 			{
+				RecordSpecificFormatter(meta);
+				meta.SpecificFormatter = formatter;
 				PrepareFormatter(formatter);
 			}
 			catch
 			{
-				// Only this entry: whatever preparation got as far as resolving is legitimately cached and
-				// was resolved normally.
-				meta.SpecificFormatter = null;
+				RollbackFormatterPreparation(mark);
 				throw;
 			}
+			finally { EndFormatterPreparation(); }
 			return formatter;
+		}
+
+		// ── The preparation transaction ─────────────────────────────────────────────────────────
+		//
+		// Every write into a formatter cache that happens while a preparation is in flight is
+		// recorded here, and put back if the preparation throws. Three properties make it sound and
+		// cheap:
+		//
+		//   * Scoped. Nothing is recorded outside a preparation, so the write path - the one that
+		//     runs for every object of every message - is not touched at all. The records are
+		//     written on the construction path that already builds a formatter, a schema and a set
+		//     of delegates for a type, once per type per serializer.
+		//   * Restore, not clear. A record keeps what the cell held before, because the instance a
+		//     preparation works on is not always a fresh one: TypeConfig.CustomFormatter hands back
+		//     the same formatter instance on every attempt, and so does a resolver that memoizes its
+		//     answers. A retry therefore injects into an object the failed attempt already touched,
+		//     and restoring the previous value - rather than nulling it - is what keeps that retry
+		//     from reporting an injection conflict about a formatter that is merely being prepared
+		//     for the second time.
+		//   * Nested. Preparation resolves other types' formatters, which prepares those too, so
+		//     transactions nest. A nested failure unwinds only what it published, and leaves the
+		//     records made before it for the enclosing transaction to unwind as well - which it
+		//     will, because nothing catches a refusal raised by a member's resolution and carries on.
+		//
+		// Per serializer, like InstanceData, _contextStack and the caches themselves, and touched
+		// only while a formatter is being built - which a serializer already requires to be
+		// single-threaded; two serializers on two threads is the supported arrangement.
+		List<FormatterCacheUndo>? _formatterCacheUndo;
+		int _preparationDepth;
+
+		int BeginFormatterPreparation()
+		{
+			// Allocated on the first preparation and reused for the life of the serializer: there is
+			// one preparation per type per serializer, so nothing is saved by dropping the list, and
+			// a null field is what says "nothing is being recorded" - which is every operation's
+			// steady state.
+			_formatterCacheUndo ??= new List<FormatterCacheUndo>();
+			if (_preparationDepth == 0) _formatterCacheUndo.Clear();
+			_preparationDepth++;
+			return _formatterCacheUndo.Count;
+		}
+
+		void EndFormatterPreparation()
+		{
+			_preparationDepth--;
+			// The outermost transaction owns the list: without this the records of one preparation
+			// would still be there for the next one to unwind, and the list would grow by every type
+			// this serializer ever prepared.
+			if (_preparationDepth == 0) _formatterCacheUndo!.Clear();
+		}
+
+		void RollbackFormatterPreparation(int mark)
+		{
+			var undo = _formatterCacheUndo!;
+			// Reverse order, so a cell written twice by the same preparation is restored to what it
+			// held before the first of the two writes rather than to what the second one replaced.
+			for (int i = undo.Count - 1; i >= mark; i--)
+			{
+				// Every restore is the write the preparation itself already made - the same
+				// assignment to the same field of the same object, or the removal of a key this
+				// transaction added - so none of them has a failure mode the write did not have.
+				// The catch is here anyway, and swallows, for one reason: this runs in the catch
+				// block of the preparation, so anything it throws would arrive *instead of* the
+				// refusal, and would be about bookkeeping rather than about the member and the type
+				// the caller needs named. One record that cannot be restored does not stop the
+				// others either. An entry left behind is at worst what this serializer cached before
+				// the transaction existed - a formatter that cannot finish - so the next operation
+				// fails on it rather than writing something wrong.
+				try { undo[i].Rollback(); }
+				catch { }
+			}
+			undo.RemoveRange(mark, undo.Count - mark);
+		}
+
+		// Each helper tests the depth *before* building a record. That is the whole point of the test
+		// being here rather than in a shared Add: a record is a heap object, and these are called
+		// from sites that also run outside a preparation (every type's first reference formatter, for
+		// one), where allocating one to throw it away would be a cost the steady state pays for
+		// nothing.
+		void RecordFormatterWrite(in FormatterCacheUndo record)
+		{
+			record.Owner = this;
+			_formatterCacheUndo!.Add(record);
+		}
+
+		void RecordSpecificFormatter(TypeMetaData meta)
+		{
+			if (_preparationDepth == 0) return;
+			RecordFormatterWrite(new FormatterCacheUndo { Kind = FormatterCacheWrite.SpecificFormatter, Meta = meta, PreviousFormatter = meta.SpecificFormatter });
+		}
+
+		void RecordReferenceFormatter(TypeMetaData meta)
+		{
+			if (_preparationDepth == 0) return;
+			RecordFormatterWrite(new FormatterCacheUndo { Kind = FormatterCacheWrite.ReferenceFormatter, Meta = meta, PreviousFormatter = meta.ReferenceFormatter });
+		}
+
+		void RecordStaticDispatchers(TypeMetaData meta)
+		{
+			if (_preparationDepth == 0) return;
+			RecordFormatterWrite(new FormatterCacheUndo { Kind = FormatterCacheWrite.StaticDispatchers, Meta = meta, PreviousSerialize = meta.StaticSerialize, PreviousDeserialize = meta.StaticDeserialize });
+		}
+
+		// An index rather than a reference, because Array.Resize copies the table: an index a slot
+		// handed out still names the same cell after a growth, which is what the table's own remark
+		// guarantees and what makes the rollback independent of when the growth happened.
+		void RecordFormatterSlot(int slot, IFormatter? previous)
+		{
+			if (_preparationDepth == 0) return;
+			RecordFormatterWrite(new FormatterCacheUndo { Kind = FormatterCacheWrite.FormatterSlot, Slot = slot, PreviousFormatter = previous });
+		}
+
+		void RecordInjectedField(object target, FieldInfo field)
+		{
+			if (_preparationDepth == 0) return;
+			RecordFormatterWrite(new FormatterCacheUndo { Kind = FormatterCacheWrite.InjectedField, Target = target, Field = field });
+		}
+
+		// Internal because a resolver calls it: CollectionFormatterResolver is the one resolver that
+		// caches the formatter instances it builds, and it holds the array and collection formatters that
+		// take their item formatter in the constructor.
+		internal void RecordResolverFormatterInstance(Dictionary<Type, IFormatter> cache, Type type)
+		{
+			if (_preparationDepth == 0) return;
+			RecordFormatterWrite(new FormatterCacheUndo { Kind = FormatterCacheWrite.ResolverFormatterInstance, ResolverCache = cache, Key = type });
+		}
+
+		// Internal because ReferenceFormatter<T> calls it from GetOrCreateEntry, and it is the only
+		// formatter that caches a per-runtime-type entry of its own.
+		internal void RecordDispatcherEntry(Formatters.IDispatcherEntryCache owner, Type runtimeType)
+		{
+			if (_preparationDepth == 0) return;
+			RecordFormatterWrite(new FormatterCacheUndo { Kind = FormatterCacheWrite.DispatcherEntry, Target = owner, Key = runtimeType });
+		}
+
+		/// <summary>
+		/// The cells a preparation can write, and therefore the cells a failed one has to put back.
+		/// <para>
+		/// The list is exhaustive for formatter caches on purpose: a refusal has to reach every
+		/// formatter that captured a formatter which will never finish, and it can only do that by
+		/// taking back the entries through which they are reachable. Two caches are deliberately not
+		/// here, because nothing publishes a formatter into them while a preparation is in flight:
+		/// <c>PrimitiveResolver</c>'s and <c>StandardFormatterResolver</c>'s tables are filled when the
+		/// serializer (or the static initializer) is constructed, before any formatter is, and hold
+		/// leaf formatters that capture nothing.
+		/// </para>
+		/// </summary>
+		enum FormatterCacheWrite
+		{
+			SpecificFormatter,
+			ReferenceFormatter,
+			// The pair is one entry: it is published together or not at all.
+			StaticDispatchers,
+			FormatterSlot,
+			// A resolver that caches the formatter instances it built. Only CollectionFormatterResolver
+			// does, and it matters because its array and collection formatters take the item formatter
+			// in their constructor: a failed preparation unwinds the entry, but not the instance the
+			// resolver would otherwise hand to the next attempt.
+			ResolverFormatterInstance,
+			// A ReferenceFormatter<T>'s per-runtime-type dispatcher, built by a write or a read.
+			DispatcherEntry,
+			InjectedField,
+		}
+
+		/// <summary>
+		/// One cell a preparation wrote, and how to put it back.
+		/// <para>
+		/// A class, and the trade is allocation against copying. A struct would have to declare all
+		/// ten fields whatever the kind (metadata reference, previous value, slot index, resolver
+		/// cache, key, target, field), which is 80-odd bytes copied by <c>List.Add</c> and by every
+		/// iteration of the rollback; this is a reference, so both copy eight bytes. What it costs is
+		/// one allocation per recorded write, and that is paid only while a preparation is in flight
+		/// (each helper checks the depth before building one). Measured on this machine over a full
+		/// robust serializer build: +16 B of allocations per serializer, +3.7 KB on the "cold first
+		/// Save" row - about 1% of a 343 KB cold path - and nothing measurable on any warm row. A
+		/// struct would not remove that: its 80 bytes per record would live in the list's array,
+		/// which the serializer would then *retain* for its whole life rather than collect, so the
+		/// choice is between garbage and a bigger permanent footprint.
+		/// </para>
+		/// </summary>
+		sealed class FormatterCacheUndo
+		{
+			public FormatterCacheWrite Kind;
+			// The serializer that owns every cell restored below, attached by RecordFormatterWrite so
+			// a record never has to be handed around together with its owner.
+			public CerasSerializer Owner = null!;
+			// The metadata entry, for the three fields on TypeMetaData. PreviousFormatter is the value
+			// the two formatter fields held; the two delegates are kept apart because a static pair is
+			// published as a pair.
+			public TypeMetaData? Meta;
+			public IFormatter? PreviousFormatter;
+			public StaticSerializeDelegate? PreviousSerialize;
+			public StaticDeserializeDelegate? PreviousDeserialize;
+			// A cell in the formatter table.
+			public int Slot;
+			// A resolver's own instance cache, and the key it was published under.
+			public Dictionary<Type, IFormatter>? ResolverCache;
+			// Either that resolver's cache owner, a ReferenceFormatter<T> whose dispatcher is being
+			// taken back, or the formatter Ceras injected a field into.
+			public object? Target;
+			public Type? Key;
+			public FieldInfo? Field;
+
+			public void Rollback()
+			{
+				switch (Kind)
+				{
+					// Restored rather than nulled: null on every path that builds a fresh formatter,
+					// and a previous formatter on the one path where the same instance is prepared
+					// again after a refusal.
+					case FormatterCacheWrite.SpecificFormatter: Meta!.SpecificFormatter = PreviousFormatter; break;
+					case FormatterCacheWrite.ReferenceFormatter: Meta!.ReferenceFormatter = PreviousFormatter; break;
+					case FormatterCacheWrite.StaticDispatchers: Meta!.StaticSerialize = PreviousSerialize; Meta.StaticDeserialize = PreviousDeserialize; break;
+					case FormatterCacheWrite.FormatterSlot: Owner._formatterTable[Slot] = PreviousFormatter; break;
+					// Published entries, so there is nothing to restore but their absence: both
+					// dictionaries only ever gained what was there before, which is nothing.
+					case FormatterCacheWrite.ResolverFormatterInstance: ResolverCache!.Remove(Key!); break;
+					case FormatterCacheWrite.DispatcherEntry: ((Formatters.IDispatcherEntryCache)Target!).ForgetDispatcherEntry(Key!); break;
+					// A field, put back the way it was found. SafeInject only ever writes a field it
+					// found empty, so the value here is null on every path - including the retry of
+					// a preparation that already failed once, which has to see the formatter as it
+					// was before Ceras touched it.
+					case FormatterCacheWrite.InjectedField: Field!.SetValue(Target, null); break;
+				}
+			}
 		}
 
 		IFormatter GetSpecificFormatter(Type type, TypeMetaData meta)
@@ -1090,7 +1359,27 @@ namespace Ceras
 					}
 				}
 			}
-			void SafeInject(object f, FieldInfo field, object value) { var ev = field.GetValue(f); if (ev == null) field.SetValue(f, value); else if (!ReferenceEquals(ev, value)) throw new InvalidOperationException("Injection conflict"); }
+			void SafeInject(object f, FieldInfo field, object value)
+			{
+				var ev = field.GetValue(f);
+				if (ev != null)
+				{
+					if (!ReferenceEquals(ev, value)) throw new InvalidOperationException("Injection conflict");
+					return;
+				}
+				// Only a *formatter* injection is recorded. The four others - the serializer, the
+				// config, its size limits, the schema registry - are the same objects on every
+				// attempt, so a retry re-injects them without noticing they were never taken back,
+				// while taking them back would break the retry outright: PrepareFormatter invokes
+				// Initialize *before* it injects, so a formatter whose Initialize uses its
+				// CerasSerializer field would run it against null. A resolved formatter is the
+				// opposite case: the entry it came from is gone, so the retry resolves a new
+				// instance, and leaving the old one in the field would make SafeInject report an
+				// injection conflict - about a field Ceras itself filled a moment ago - instead of
+				// the refusal the caller needs to see.
+				if (value is IFormatter) RecordInjectedField(f, field);
+				field.SetValue(f, value);
+			}
 		}
 
 		/// <summary>

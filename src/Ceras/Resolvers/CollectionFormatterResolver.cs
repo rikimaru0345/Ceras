@@ -1,4 +1,4 @@
-﻿namespace Ceras.Resolvers
+namespace Ceras.Resolvers
 {
     using Formatters;
     using Helpers;
@@ -148,7 +148,7 @@
                     }
                 }
 
-                _formatterInstances[type] = formatter;
+                Cache(type, formatter);
                 return formatter;
             }
 
@@ -165,7 +165,7 @@
             {
                 var formatterType = typeof(StackFormatter<>).MakeGenericType(closedStack.GetGenericArguments());
                 formatter = (IFormatter)Ceras.Helpers.Instantiator.Create(formatterType);
-                _formatterInstances[type] = formatter;
+                Cache(type, formatter);
                 return formatter;
             }
 
@@ -174,7 +174,7 @@
             {
                 var formatterType = typeof(QueueFormatter<>).MakeGenericType(closedQueue.GetGenericArguments());
                 formatter = (IFormatter)Ceras.Helpers.Instantiator.Create(formatterType);
-                _formatterInstances[type] = formatter;
+                Cache(type, formatter);
                 return formatter;
             }
 
@@ -208,7 +208,7 @@
                 var formatterType = typeof(CollectionFormatter<,>).MakeGenericType(type, itemType);
                 formatter = (IFormatter)Ceras.Helpers.Instantiator.Create(formatterType, _ceras);
 
-                _formatterInstances[type] = formatter;
+                Cache(type, formatter);
                 return formatter;
             }
 
@@ -220,6 +220,30 @@
         private static IFormatter ArrayRankTooHigh(int rank)
         {
             throw new InvalidOperationException("Multi-dimensional array of rank " + rank + " is not yet supported, please open an issue on github");
+        }
+
+        /// <summary>
+        /// Publishes a formatter instance this resolver built, and tells the serializer about it.
+        /// <para>
+        /// This is the one resolver that caches the instances it builds, and it matters to a failed
+        /// preparation: the array and collection formatters take the item's reference formatter in
+        /// their constructor, so an instance published while a preparation is in flight holds a
+        /// formatter that preparation was in the middle of building. Every other formatter cache in
+        /// this assembly is the serializer's own, and a refusal unwinds those - but this one is the
+        /// resolver's, and the next attempt for the same type would be handed the same half-built
+        /// instance by the line at the top of <see cref="GetFormatter"/>. So the write is recorded
+        /// the same way, and the refusal takes the entry back with it.
+        /// </para>
+        /// <para>
+        /// Nothing is recorded when no preparation is in flight, and that is not a gap: an instance
+        /// built outside a preparation can only have captured formatters that were complete when it
+        /// took them (there is nothing in flight to capture), so it stays cached correctly.
+        /// </para>
+        /// </summary>
+        private void Cache(Type type, IFormatter formatter)
+        {
+            _ceras.RecordResolverFormatterInstance(_formatterInstances, type);
+            _formatterInstances[type] = formatter;
         }
     }
 }
