@@ -239,6 +239,16 @@ namespace Ceras.Resolvers
         /// built outside a preparation can only have captured formatters that were complete when it
         /// took them (there is nothing in flight to capture), so it stays cached correctly.
         /// </para>
+        /// <para>
+        /// Whether a retained instance can be used stale is a separate question, and this is not a
+        /// proof that it cannot be: PrepareFormatter resolves an injected formatter field again on
+        /// every preparation, so for every formatter this resolver builds today the refusal is
+        /// re-raised before the retained instance gets to write - but that is a property of those
+        /// formatters, not of this cache. The rollback is here so that the rule CerasSerializer's
+        /// preparation transaction states - nothing published during a failed preparation survives
+        /// it - holds for this cache too, instead of resting on a property of the formatters that
+        /// happen to live in it today.
+        /// </para>
         /// </summary>
         private void Cache(Type type, IFormatter formatter)
         {

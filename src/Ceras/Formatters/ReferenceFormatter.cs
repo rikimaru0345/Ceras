@@ -14,12 +14,17 @@ namespace Ceras.Formatters {
 	/// Implemented by a formatter that caches a per-runtime-type entry of its own while it runs, so
 	/// that a failed preparation can unpublish one it published in flight.
 	/// <para>
-	/// Only the rollback reaches this. The entries <see cref="ReferenceFormatter{T}"/> holds are
-	/// built by a write or a read, never by a preparation - Ceras's own preparation resolves
-	/// formatters and injects them, and does neither - so the case this exists for is a formatter of
-	/// the caller's own that serializes from <c>Initialize</c>: the dispatch it builds there would
-	/// capture a specific formatter that is still being prepared, and would then outlive a refusal
-	/// that undoes everything else.
+	/// <b>How a preparation can get here.</b> Ceras's own preparation resolves formatters and
+	/// injects them, and does neither - so for every formatter Ceras builds itself this cache is
+	/// written by a write or a read, never mid-preparation. A formatter of the *caller's* is
+	/// different, and the difference is public API rather than anything exotic: a custom resolver or
+	/// <c>OnResolveFormatter</c> callback may capture the serializer
+	/// (<c>c.OnResolveFormatter((s, t) => new MyFormatter(s))</c> is the ordinary idiom), and a
+	/// custom formatter's <c>Initialize</c> may serialize through it - to prime something, to compute
+	/// a default, or simply because the caller wanted to. That write is a public
+	/// <c>Serialize</c> call, it builds a dispatcher here, and if the value it writes is of a type
+	/// whose formatter is the one still being prepared, the dispatcher captures that in-progress
+	/// formatter. So this is a real route to a stale entry, not a theoretical one.
 	/// </para>
 	/// </summary>
 	internal interface IDispatcherEntryCache
@@ -257,7 +262,19 @@ namespace Ceras.Formatters {
 			// (a robust context refusing a resolver selection is one), so "built" and "published" have to
 			// be separate steps for a failure here to leave nothing behind.
 			var built = new DispatcherEntry(type);
-			if (built.IsType) { entry = built; return built; }   // a Type value needs no specific formatter
+			if (built.IsType)
+			{
+				// Recorded like the publication below, and for the same reason. A Type entry is the
+				// benign case - it holds no formatter at all (a Type value is written and read behind the
+				// InlineType marker, which returns before any of the three fields below is reached), so
+				// unwinding it cannot change a byte. It is recorded because "recorded in every case a
+				// dispatcher is published" is a rule a later change can rely on, and because the cost of
+				// being wrong here is the same as for any other entry: an entry that outlives the
+				// preparation it was built in.
+				_ceras.RecordDispatcherEntry(this, type);
+				entry = built;
+				return built;
+			}
 
 			var formatter = _ceras.GetSpecificFormatter(type);
 			if (formatter == null) throw new InvalidOperationException($"Could not find specific formatter for type '{type.FullName}'");

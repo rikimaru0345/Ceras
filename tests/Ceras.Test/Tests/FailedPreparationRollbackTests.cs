@@ -184,12 +184,13 @@ namespace Ceras.Test.Tests.FailedPreparationRollback
             Assert.Equal(new[] { 1, 2, 3 }, ceras.Deserialize<int[]>(ceras.Serialize(new[] { 1, 2, 3 })));
 
             // What this does *not* isolate is the resolver's own instance cache: with that one
-            // rollback disabled the test still passes, because PrepareFormatter resolves the array
+            // rollback disabled this test still passes, because PrepareFormatter resolves the array
             // formatter's injected element field again on every preparation, so the refusal is
-            // re-raised before the stale instance can be used to write. The entry is still taken
-            // back, so that the invariant this whole change is about - nothing published during a
-            // failed preparation survives it - holds of every formatter cache rather than most of
-            // them; see CerasSerializer.FormatterCacheWrite.
+            // re-raised before the retained instance can be used to write. That is a property of
+            // today's array formatter, not of the cache - which is why the entry is taken back
+            // anyway, so the rule this whole change is about (nothing published during a failed
+            // preparation survives it) does not depend on it. See
+            // CerasSerializer.FormatterCacheWrite for what is and is not covered.
         }
 
         // ── the generated door: the same publication, from source-generated code ──────────────

@@ -161,6 +161,10 @@ namespace Ceras
 			if (stringTypeConfig?.CustomFormatter != null) stringFormatter = stringTypeConfig.CustomFormatter;
 			else if (Config.SizeLimits.MaxStringLength < uint.MaxValue) stringFormatter = new MaxSizeStringFormatter(Config.SizeLimits.MaxStringLength);
 			else stringFormatter = new StringFormatter();
+			// Outside a preparation transaction, deliberately: nothing is in flight here (the
+			// serializer is still being constructed and only the string and Type formatters exist),
+			// and what these two calls prepare - the serializer itself and the config - are the same
+			// objects on every attempt, so there is nothing a later failure could leave inconsistent.
 			PrepareFormatter(stringFormatter);
 			SetFormatters(typeof(string), stringFormatter, stringFormatter);
 
@@ -1026,7 +1030,11 @@ namespace Ceras
 		}
 
 		// Internal because ReferenceFormatter<T> calls it from GetOrCreateEntry, and it is the only
-		// formatter that caches a per-runtime-type entry of its own.
+		// formatter that caches a per-runtime-type entry of its own. Ceras's own preparation never
+		// reaches that cache (it resolves and injects, and does neither write nor read); a custom
+		// formatter that serializes from its Initialize does, through the public Serialize, and a
+		// dispatcher it builds there captures whatever specific formatter was in flight - see
+		// IDispatcherEntryCache for that route in full.
 		internal void RecordDispatcherEntry(Formatters.IDispatcherEntryCache owner, Type runtimeType)
 		{
 			if (_preparationDepth == 0) return;
@@ -1034,15 +1042,36 @@ namespace Ceras
 		}
 
 		/// <summary>
-		/// The cells a preparation can write, and therefore the cells a failed one has to put back.
+		/// The cells this change knows a preparation writes, and therefore the cells a failed one
+		/// puts back. A refusal has to reach every formatter that captured a formatter which will
+		/// never finish, and it can only do that by taking back the entries through which they are
+		/// reachable - so the list is a statement of what is *covered*, not a proof that it is
+		/// complete.
 		/// <para>
-		/// The list is exhaustive for formatter caches on purpose: a refusal has to reach every
-		/// formatter that captured a formatter which will never finish, and it can only do that by
-		/// taking back the entries through which they are reachable. Two caches are deliberately not
-		/// here, because nothing publishes a formatter into them while a preparation is in flight:
-		/// <c>PrimitiveResolver</c>'s and <c>StandardFormatterResolver</c>'s tables are filled when the
-		/// serializer (or the static initializer) is constructed, before any formatter is, and hold
+		/// Not covered, each for a stated reason:
+		/// <list type="bullet">
+		/// <item><description>
+		/// <c>PrimitiveResolver</c>'s and <c>StandardFormatterResolver</c>'s tables: filled when the
+		/// serializer (or a static initializer) is constructed, before any formatter is, and holding
 		/// leaf formatters that capture nothing.
+		/// </description></item>
+		/// <item><description>
+		/// <c>TypeConfig</c>, and the <c>SchemaRegistry</c> a robust context reconciles during
+		/// selection: neither is formatter state, and a selection that failed leaves the save
+		/// refused, so the next attempt is refused the same way rather than writing something the
+		/// first one did not.
+		/// </description></item>
+		/// <item><description>
+		/// A cache a resolver or a formatter of the caller's keeps to itself, outside any
+		/// <c>Record*</c> call below. <c>CollectionFormatterResolver</c> is the one such cache in
+		/// this assembly and it does report itself; nothing can make that exhaustive for user code.
+		/// </description></item>
+		/// </list>
+		/// <para>
+		/// <see cref="TypeMetaData.PrimarySchema"/> and the configuration entry it is derived from
+		/// are deliberately out of scope for the same reason: they are a deterministic function of
+		/// the type and the sealed config, so re-deriving them on a retry produces the same schema
+		/// and the same refusals - there is nothing to unwind.
 		/// </para>
 		/// </summary>
 		enum FormatterCacheWrite
@@ -1057,7 +1086,9 @@ namespace Ceras
 			// in their constructor: a failed preparation unwinds the entry, but not the instance the
 			// resolver would otherwise hand to the next attempt.
 			ResolverFormatterInstance,
-			// A ReferenceFormatter<T>'s per-runtime-type dispatcher, built by a write or a read.
+			// A ReferenceFormatter<T>'s per-runtime-type dispatcher. Ceras's own preparation never
+			// builds one; a custom formatter that serializes from its Initialize can, and the entry
+			// it builds captures the formatter that was in flight.
 			DispatcherEntry,
 			InjectedField,
 		}
