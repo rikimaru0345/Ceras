@@ -8,8 +8,15 @@ using Ceras.Generated;
 // The closed instantiation EmitterChoiceBenchmarks measures has to be named: a closed generic is
 // discovered through the members that reach it, and nothing in this project has a member of this
 // type, so nothing would emit a formatter for it and both halves of the benchmark would silently
-// measure the same (reflection) path. Scoped to this project's context, so it joins no other.
-[assembly: Ceras.CerasKnownType<Ceras.Benchmarks.GenericEmitterBox<int>>(Ceras.Benchmarks.BenchContext.Name)]
+// measure the same (reflection) path.
+//
+// Scoped to EmitterChoice's own context, not BenchContext: a type joining the roadmap benchmark
+// context extends the manifest every World and size benchmark in this project measures against,
+// which would move those baselines' schemas and bytes and quietly invalidate every number already
+// recorded for them. A benchmark that perturbs the corpus it is meant to sit alongside is worse than
+// no benchmark. This is the same reasoning as the dedicated context in the test suite's parity
+// tests.
+[assembly: Ceras.CerasKnownType<Ceras.Benchmarks.GenericEmitterBox<int>>(Ceras.Benchmarks.EmitterChoiceContext.Name)]
 
 namespace Ceras.Benchmarks
 {
@@ -56,24 +63,45 @@ namespace Ceras.Benchmarks
     // ---------------------------------------------------------------------------------
     // One shape, two emitters (see EmitterChoiceBenchmarks).
     //
-    // PlainEmitterBox is written by RobustCodeEmitter; GenericEmitterBox<int> is written by
-    // GenericFormatterEmitter, one open template per definition plus a sealed subclass per closed
-    // type. The two carry the same five members with the same types, so a difference in the
-    // measurement is the emitter and not the data. The nested class member is there because a
-    // nested type exercises the per-member formatter field, and the List<int> because a collection
-    // member is where the two emitters' per-member call shapes (concrete vs interface) are most
-    // visible.
+    // These three models deliberately do NOT join BenchContext. A type joining the roadmap
+    // benchmark context extends the manifest every World and size benchmark here measures against,
+    // which moves those baselines' schemas and bytes and invalidates every number already recorded
+    // for them. They get their own context so adding them is free for the existing corpus — the
+    // same reason the test suite's parity tests use a dedicated context.
     // ---------------------------------------------------------------------------------
 
-    [CerasContext(BenchContext.Name)]
+    /// <summary>
+    /// The serialization context for <see cref="EmitterChoiceBenchmarks"/>' models, kept separate
+    /// from <see cref="BenchContext"/> so they cannot perturb the roadmap baselines.
+    /// </summary>
+    public static class EmitterChoiceContext
+    {
+        public const string Name = "EmitterChoice";
+    }
+
+    [CerasContext(EmitterChoiceContext.Name)]
     [CerasSerializable]
+    // PlainEmitterBox is written by RobustCodeEmitter; GenericEmitterBox<int> is written by
+    // GenericFormatterEmitter, one open template per definition plus a sealed subclass per closed
+    // type. The two carry the same five members with the same types and the same values. The nested
+    // class member is there because a nested type exercises the per-member formatter field, and the
+    // List<int> because a collection member is where the two emitters' per-member call shapes
+    // (concrete vs interface) are most visible.
+    //
+    // The members do NOT come out in the same order, and that is a property of the generic path
+    // rather than of this fixture. MemberSortKey leads with the member type's robust name, and an
+    // open type parameter's robust name is '!' + ordinal — "!0" — which sorts ahead of every named
+    // type. So Extra is written first by the generic emitter and third by the robust one, which
+    // also breaks up the batching of the two adjacent ints. EmitterChoiceBenchmarks accounts for
+    // this; see there before reading its numbers as dispatch cost.
+    // ---------------------------------------------------------------------------------
     public class EmitterBenchLeaf
     {
         public int Value;
         public string Name;
     }
 
-    [CerasContext(BenchContext.Name)]
+    [CerasContext(EmitterChoiceContext.Name)]
     [CerasSerializable]
     public class PlainEmitterBox
     {
@@ -84,7 +112,7 @@ namespace Ceras.Benchmarks
         public int Extra;
     }
 
-    [CerasContext(BenchContext.Name)]
+    [CerasContext(EmitterChoiceContext.Name)]
     [CerasSerializable]
     public class GenericEmitterBox<T>
     {
