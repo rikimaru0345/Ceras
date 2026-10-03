@@ -36,21 +36,13 @@ namespace Ceras.SourceGenerator
             // instantiation), so a bad signature is diagnosed once no matter how many closures exist.
             MemberExplorer.ReportUnsupportedCallbacks(context, definition, attrs);
 
-            var beforeSerialize = MemberExplorer.FindCallback(definition, attrs, CallbackKind.Serialize, isBefore: true);
-            var afterSerialize = MemberExplorer.FindCallback(definition, attrs, CallbackKind.Serialize, isBefore: false);
-            var onBefore = MemberExplorer.FindCallback(definition, attrs, CallbackKind.Deserialize, isBefore: true);
-            var onAfter = MemberExplorer.FindCallback(definition, attrs, CallbackKind.Deserialize, isBefore: false);
-            var callbacks = new List<CallbackInfo>();
-            if (beforeSerialize != null) callbacks.Add(beforeSerialize);
-            if (afterSerialize != null) callbacks.Add(afterSerialize);
-            if (onBefore != null) callbacks.Add(onBefore);
-            if (onAfter != null) callbacks.Add(onAfter);
-            bool needsCerasField = definition.IsReferenceType
-                || (beforeSerialize != null && beforeSerialize.ParameterKind == CallbackParameterKind.Serializer)
-                || (afterSerialize != null && afterSerialize.ParameterKind == CallbackParameterKind.Serializer)
-                || (onBefore != null && onBefore.ParameterKind == CallbackParameterKind.Serializer)
-                || (onAfter != null && onAfter.ParameterKind == CallbackParameterKind.Serializer);
-            var accessors = new AccessorEmitter(compilation, context.ReportDiagnostic, definition, members, bestCtor, callbacks.Count > 0 ? callbacks : null);
+            var callbacks = MemberExplorer.FindCallbacks(definition, attrs);
+            var beforeSerialize = callbacks.BeforeSerialize;
+            var afterSerialize = callbacks.AfterSerialize;
+            var onBefore = callbacks.BeforeDeserialize;
+            var onAfter = callbacks.AfterDeserialize;
+            bool needsCerasField = callbacks.NeedsCerasField(definition.IsReferenceType);
+            var accessors = new AccessorEmitter(compilation, context.ReportDiagnostic, definition, members, bestCtor, callbacks.Any ? callbacks.ToList() : null);
 
             sb.AppendLine($"    internal class {baseName}{typeParams} : global::Ceras.Formatters.FormatterBase<{typeFqn}>{constraints}");
             sb.AppendLine("    {");
@@ -65,18 +57,15 @@ namespace Ceras.SourceGenerator
             // early is better than silently dropping the later field. (CASE B does not apply here: the
             // field type is always the universal IFormatter<openType>, so no generated formatter type is
             // named at compile time and there is no broken reference to detect.)
-            ValidateFormatterFieldNameCollisions(context, definition, members);
-            var seen = new HashSet<string>();
-            foreach (var m in members)
-            {
-                if (IsFastPrimitive(m.Type)) continue;
-                string fieldName = MakeFormatterFieldName(m.Type);
-                if (!seen.Add(fieldName)) continue;
+            // IFormatter<openType> so injection resolves the right formatter per closed
+            // instantiation (reference wrappers included), and protected for inherited injection.
+            MemberCodeEmitter.EmitFormatterFields(sb, context, definition, members, m => {
                 string memberTypeFqn = m.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-                sb.AppendLine("        [global::Ceras.Formatters.CerasInject]");
-                sb.AppendLine($"        protected global::Ceras.Formatters.IFormatter<{memberTypeFqn}> {fieldName};");
-            }
-            sb.AppendLine();
+                return (sb2, fieldName) => {
+                    sb2.AppendLine("        [global::Ceras.Formatters.CerasInject]");
+                    sb2.AppendLine($"        protected global::Ceras.Formatters.IFormatter<{memberTypeFqn}> {fieldName};");
+                };
+            });
 
             // No Initialize override: FormatterBase already has an empty one and the serializer finds
             // "Initialize" by name with Instance|NonPublic, which returns an inherited protected method.
@@ -85,116 +74,21 @@ namespace Ceras.SourceGenerator
             // --- Serialize ---
             sb.AppendLine($"        public override void Serialize(global::System.Buffers.IBufferWriter<byte> writer, {typeFqn} value)");
             sb.AppendLine("        {");
-            // Same bracketing as RobustCodeEmitter: [OnBeforeSerialize] before the first member read,
-            // [OnAfterSerialize] after the last member write.
-            if (beforeSerialize != null)
-                sb.AppendLine($"            {accessors.CallbackCallExpression(beforeSerialize, "value", RobustCodeEmitter.CallbackArgument(beforeSerialize, "_ceras"))};");
-            BatchedMemberEmitter.EmitWrites(
-                sb,
-                members,
-                m => accessors.MemberReadExpression(m, "value"),
-                m => MakeFormatterFieldName(m.Type),
-                "            ");
-            if (afterSerialize != null)
-                sb.AppendLine($"            {accessors.CallbackCallExpression(afterSerialize, "value", RobustCodeEmitter.CallbackArgument(afterSerialize, "_ceras"))};");
+            // Same body as the robust emitter, from MemberCodeEmitter — see there for why.
+            MemberCodeEmitter.EmitSerializeBody(sb, accessors, members, beforeSerialize, afterSerialize);
             sb.AppendLine("        }");
             sb.AppendLine();
 
             // --- Deserialize ---
             sb.AppendLine($"        public override void Deserialize(ref global::System.Buffers.SequenceReader<byte> reader, ref {typeFqn} value)");
             sb.AppendLine("        {");
-            if (definition.IsReferenceType)
-            {
-                sb.AppendLine("                bool __ceras_fresh = _ceras.ConsumeCurrentObjectFresh();");
-                sb.AppendLine("                if (value == null)");
-                sb.AppendLine("                {");
-                if (accessors.CtorIsDirectNew)
-                    sb.AppendLine($"                    value = new {typeFqn}();");
-                else
-                    sb.AppendLine($"                    value = ({typeFqn})global::System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof({typeFqn}));");
-                sb.AppendLine("                    __ceras_fresh = true;");
-                sb.AppendLine("                    _ceras.SetCurrentObject(value);");
-                if (accessors.CtorNeedsAccessor && bestCtor != null && bestCtor.Parameters.Length == 0)
-                    sb.AppendLine($"                    {accessors.CtorCallTarget}__ceras_ctor(value);");
-                sb.AppendLine("                }");
-            }
+            MemberCodeEmitter.EmitDeserializePrologue(sb, accessors, definition, members, bestCtor, onBefore);
 
-            if (onBefore != null)
-                sb.AppendLine($"                {accessors.CallbackCallExpression(onBefore, "value", RobustCodeEmitter.CallbackArgument(onBefore, "_ceras"))};");
-
-            foreach (var m in members)
-            {
-                string fieldName = MakeFormatterFieldName(m.Type);
-                string memberTypeFqn = m.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-                string localName = "l_" + SanitizeIdentifier(m.Name);
-
-                if (IsFastPrimitive(m.Type))
-                {
-                    sb.AppendLine($"                {memberTypeFqn} {localName} = default;");
-                    sb.AppendLine($"                {localName} = {RobustCodeEmitter.GetPrimitiveReadExpression(m.Type, "reader")};");
-                }
-                else
-                {
-                    // Seed the local from the existing member value so Load(ref existing) reuses it in
-                    // place (see ConstructionReuseContractTests). This must NOT be gated on
-                    // m.Type.IsReferenceType: for an
-                    // open type parameter T that property is always false, so a closed reference-type
-                    // instantiation would hand `default` to the injected ReferenceFormatter<T> and
-                    // allocate a fresh object, violating the reuse contract. Unreadable (write-only)
-                    // members still start from default.
-                    // A value-type member needs the seed for the same reason an open T does, and for a
-                    // further one: the struct's own formatter seeds *its* reference fields from the local
-                    // it is handed, so a `default` seed would discard the references the caller's struct
-                    // already holds. Members whose formatter overwrites the local are unaffected by the
-                    // extra copy.
-                    // The non-generic emitter (RobustCodeEmitter.WriteFormatterClass) seeds the same way
-                    // and for the same reason; neither of them gates the seed on IsReferenceType.
-                    string initial = CanReadMember(m)
-                        ? accessors.MemberReadExpression(m, "value")
-                        : "default";
-                    sb.AppendLine($"                {memberTypeFqn} {localName} = {initial};");
-                    sb.AppendLine($"                {fieldName}.Deserialize(ref reader, ref {localName});");
-                }
-            }
-
-            if (bestCtor != null && bestCtor.Parameters.Length > 0)
-            {
-                var args = string.Join(", ", bestCtor.Parameters.Select(p =>
-                {
-                    var match = MemberExplorer.FindMemberForParameter(p, members);
-                    return match != null
-                        ? accessors.CtorParameterModifier(p) + "l_" + SanitizeIdentifier(match.Name)
-                        : RobustCodeEmitter.FormatDefaultArgument(p);
-                }));
-                sb.AppendLine("                if (__ceras_fresh)");
-                sb.AppendLine("                {");
-                sb.AppendLine($"                    {accessors.CtorCallTarget}__ceras_ctor(value, {args});");
-                sb.AppendLine("                }");
-            }
-
-            foreach (var m in members)
-            {
-                string localName = "l_" + SanitizeIdentifier(m.Name);
-                accessors.WriteMemberSet(sb, m, "value", localName, 16);
-            }
-
-            if (onAfter != null)
-            {
-                if (definition.IsReferenceType)
-                    sb.AppendLine("                _ceras.EnqueueDeserializeCallback(value, __ceras_cb_after_invoke);");
-                else
-                    sb.AppendLine($"                {accessors.CallbackCallExpression(onAfter, "value", RobustCodeEmitter.CallbackArgument(onAfter, "_ceras"))};");
-            }
+            MemberCodeEmitter.EmitDeserializeEpilogue(sb, accessors, definition, members, bestCtor, onAfter);
             sb.AppendLine("        }");
             sb.AppendLine();
 
-            if (onAfter != null && definition.IsReferenceType)
-            {
-                string call = accessors.CallbackCallExpression(onAfter, "__target", RobustCodeEmitter.CallbackArgument(onAfter, "__ceras"));
-                sb.AppendLine("        static readonly global::System.Action<global::Ceras.CerasSerializer, object> __ceras_cb_after_invoke =");
-                sb.AppendLine($"            static (__ceras, __target) => {call};");
-                sb.AppendLine();
-            }
+            MemberCodeEmitter.EmitDeferredAfterDeserializeHelper(sb, accessors, definition, onAfter);
 
             accessors.EmitDeclarations(sb, namespaceHelpers);
 

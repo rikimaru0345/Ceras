@@ -5,6 +5,12 @@ using System.Linq;
 using Ceras.Format;
 using Ceras.Generated;
 
+// The closed instantiation EmitterChoiceBenchmarks measures has to be named: a closed generic is
+// discovered through the members that reach it, and nothing in this project has a member of this
+// type, so nothing would emit a formatter for it and both halves of the benchmark would silently
+// measure the same (reflection) path. Scoped to this project's context, so it joins no other.
+[assembly: Ceras.CerasKnownType<Ceras.Benchmarks.GenericEmitterBox<int>>(Ceras.Benchmarks.BenchContext.Name)]
+
 namespace Ceras.Benchmarks
 {
     // ==================================================================================================
@@ -45,6 +51,48 @@ namespace Ceras.Benchmarks
         public float A;
         public double B;
         public string S;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // One shape, two emitters (see EmitterChoiceBenchmarks).
+    //
+    // PlainEmitterBox is written by RobustCodeEmitter; GenericEmitterBox<int> is written by
+    // GenericFormatterEmitter, one open template per definition plus a sealed subclass per closed
+    // type. The two carry the same five members with the same types, so a difference in the
+    // measurement is the emitter and not the data. The nested class member is there because a
+    // nested type exercises the per-member formatter field, and the List<int> because a collection
+    // member is where the two emitters' per-member call shapes (concrete vs interface) are most
+    // visible.
+    // ---------------------------------------------------------------------------------
+
+    [CerasContext(BenchContext.Name)]
+    [CerasSerializable]
+    public class EmitterBenchLeaf
+    {
+        public int Value;
+        public string Name;
+    }
+
+    [CerasContext(BenchContext.Name)]
+    [CerasSerializable]
+    public class PlainEmitterBox
+    {
+        public int Number;
+        public string Text;
+        public List<int> Items;
+        public EmitterBenchLeaf Leaf;
+        public int Extra;
+    }
+
+    [CerasContext(BenchContext.Name)]
+    [CerasSerializable]
+    public class GenericEmitterBox<T>
+    {
+        public int Number;
+        public string Text;
+        public List<int> Items;
+        public EmitterBenchLeaf Leaf;
+        public T Extra;
     }
 
     // Private generic member: exercises generated generic accessors on the hot path.
