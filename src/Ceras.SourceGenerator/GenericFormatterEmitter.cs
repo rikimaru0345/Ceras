@@ -93,59 +93,7 @@ namespace Ceras.SourceGenerator
             // --- Deserialize ---
             sb.AppendLine($"        public override void Deserialize(ref global::System.Buffers.SequenceReader<byte> reader, ref {typeFqn} value)");
             sb.AppendLine("        {");
-            if (definition.IsReferenceType)
-            {
-                sb.AppendLine("                bool __ceras_fresh = _ceras.ConsumeCurrentObjectFresh();");
-                sb.AppendLine("                if (value == null)");
-                sb.AppendLine("                {");
-                if (accessors.CtorIsDirectNew)
-                    sb.AppendLine($"                    value = new {typeFqn}();");
-                else
-                    sb.AppendLine($"                    value = ({typeFqn})global::System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof({typeFqn}));");
-                sb.AppendLine("                    __ceras_fresh = true;");
-                sb.AppendLine("                    _ceras.SetCurrentObject(value);");
-                if (accessors.CtorNeedsAccessor && bestCtor != null && bestCtor.Parameters.Length == 0)
-                    sb.AppendLine($"                    {accessors.CtorCallTarget}__ceras_ctor(value);");
-                sb.AppendLine("                }");
-            }
-
-            if (onBefore != null)
-                sb.AppendLine($"                {accessors.CallbackCallExpression(onBefore, "value", RobustCodeEmitter.CallbackArgument(onBefore, "_ceras"))};");
-
-            foreach (var m in members)
-            {
-                string fieldName = MakeFormatterFieldName(m.Type);
-                string memberTypeFqn = m.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-                string localName = "l_" + SanitizeIdentifier(m.Name);
-
-                if (IsFastPrimitive(m.Type))
-                {
-                    sb.AppendLine($"                {memberTypeFqn} {localName} = default;");
-                    sb.AppendLine($"                {localName} = {RobustCodeEmitter.GetPrimitiveReadExpression(m.Type, "reader")};");
-                }
-                else
-                {
-                    // Seed the local from the existing member value so Load(ref existing) reuses it in
-                    // place (see ConstructionReuseContractTests). This must NOT be gated on
-                    // m.Type.IsReferenceType: for an
-                    // open type parameter T that property is always false, so a closed reference-type
-                    // instantiation would hand `default` to the injected ReferenceFormatter<T> and
-                    // allocate a fresh object, violating the reuse contract. Unreadable (write-only)
-                    // members still start from default.
-                    // A value-type member needs the seed for the same reason an open T does, and for a
-                    // further one: the struct's own formatter seeds *its* reference fields from the local
-                    // it is handed, so a `default` seed would discard the references the caller's struct
-                    // already holds. Members whose formatter overwrites the local are unaffected by the
-                    // extra copy.
-                    // The non-generic emitter (RobustCodeEmitter.WriteFormatterClass) seeds the same way
-                    // and for the same reason; neither of them gates the seed on IsReferenceType.
-                    string initial = CanReadMember(m)
-                        ? accessors.MemberReadExpression(m, "value")
-                        : "default";
-                    sb.AppendLine($"                {memberTypeFqn} {localName} = {initial};");
-                    sb.AppendLine($"                {fieldName}.Deserialize(ref reader, ref {localName});");
-                }
-            }
+            MemberCodeEmitter.EmitDeserializePrologue(sb, accessors, definition, members, bestCtor, onBefore);
 
             if (bestCtor != null && bestCtor.Parameters.Length > 0)
             {

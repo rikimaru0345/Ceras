@@ -115,77 +115,13 @@ namespace Ceras.SourceGenerator {
 				sb.AppendLine("        }");
 			}
 			else {
-				if (type.IsReferenceType) {
-					sb.AppendLine("                bool __ceras_fresh = _ceras.ConsumeCurrentObjectFresh();");
-					sb.AppendLine("                if (value == null)");
-					sb.AppendLine("                {");
-					if (accessors.CtorIsDirectNew) {
-						// Accessible parameterless constructor: ordinary allocation is enough.
-						// Nothing can reference the instance before it is constructed, so we register after.
-						sb.AppendLine($"                    value = new {typeFqn}();");
-					}
-					else {
-						// Allocate uninitialized so the instance can be registered before the constructor runs.
-						// This preserves identity for cyclic graphs whose constructor parameters reference
-						// the object currently being built.
-						sb.AppendLine($"                    value = ({typeFqn})global::System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof({typeFqn}));");
-					}
-					sb.AppendLine("                    __ceras_fresh = true;");
-					sb.AppendLine("                    _ceras.SetCurrentObject(value);");
-
-					if (accessors.CtorNeedsAccessor && bestCtor != null && bestCtor.Parameters.Length == 0) {
-						// Inaccessible parameterless constructor: invoke it through the accessor.
-						sb.AppendLine($"                    {accessors.CtorCallTarget}__ceras_ctor(value);");
-					}
-					sb.AppendLine("                }");
-				}
-
-				if (onBefore != null) {
-					sb.AppendLine($"                {accessors.CallbackCallExpression(onBefore, "value", CallbackArgument(onBefore, "_ceras"))};");
-				}
-
-				var bestCtorForMapping = bestCtor;
-
-				// Read all members into locals first (to support constructors with parameters and arbitrary field order)
-				foreach (var m in members) {
-					string fieldName = MakeFormatterFieldName(m.Type);
-					string memberTypeFqn = m.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-					string safeName = TypeHelpers.SanitizeIdentifier(m.Name);
-					string localName = "l_" + safeName;
-
-					if (TypeHelpers.IsFastPrimitive(m.Type)) {
-						sb.AppendLine($"                {memberTypeFqn} {localName} = default;");
-						string readExpr = GetPrimitiveReadExpression(m.Type, "reader");
-						sb.AppendLine($"                {localName} = {readExpr};");
-					}
-					else {
-						// Seed the local from the existing member value so that Load(ref existing) and
-						// field-initialized containers are populated in place instead of being replaced.
-						// This mirrors ReferenceFormatter.DeserializeUntyped and the confirmed reuse
-						// contract (see ConstructionReuseContractTests): reuse iff non-null and exact stored
-						// type; collections
-						// clear+refill; arrays reuse only on exact length; null sets null; aliases resolve
-						// through the object cache. Members that cannot be read start from default.
-						//
-						// This must NOT be gated on m.Type.IsReferenceType: a *value-type* member holds
-						// references of its own, and its formatter seeds those from the local it was
-						// handed — so `default` here silently discards the List/array the caller's struct
-						// already holds and allocates a fresh one instead. Seeding is harmless for the
-						// members that overwrite the local wholesale; the ones that only overwrite their
-						// reference fields are exactly the ones that need it.
-						string initial = MemberExplorer.CanReadMember(m)
-							? accessors.MemberReadExpression(m, "value")
-							: "default";
-						sb.AppendLine($"                {memberTypeFqn} {localName} = {initial};");
-						sb.AppendLine($"                {fieldName}.Deserialize(ref reader, ref {localName});");
-					}
-				}
+				MemberCodeEmitter.EmitDeserializePrologue(sb, accessors, type, members, bestCtor, onBefore);
 
 				// Invoke the constructor (with parameters) now that all members were read into locals.
 				// Only when this dispatch actually produced a new instance: reusing an existing object
 				// must not run its constructor (or its field initializers) again.
-				if (bestCtorForMapping != null && bestCtorForMapping.Parameters.Length > 0) {
-					var args = string.Join(", ", bestCtorForMapping.Parameters.Select(p => {
+				if (bestCtor != null && bestCtor.Parameters.Length > 0) {
+					var args = string.Join(", ", bestCtor.Parameters.Select(p => {
 						var match = MemberExplorer.FindMemberForParameter(p, members);
 						return match != null
 							? accessors.CtorParameterModifier(p) + "l_" + TypeHelpers.SanitizeIdentifier(match.Name)
