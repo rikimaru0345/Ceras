@@ -36,21 +36,13 @@ namespace Ceras.SourceGenerator
             // instantiation), so a bad signature is diagnosed once no matter how many closures exist.
             MemberExplorer.ReportUnsupportedCallbacks(context, definition, attrs);
 
-            var beforeSerialize = MemberExplorer.FindCallback(definition, attrs, CallbackKind.Serialize, isBefore: true);
-            var afterSerialize = MemberExplorer.FindCallback(definition, attrs, CallbackKind.Serialize, isBefore: false);
-            var onBefore = MemberExplorer.FindCallback(definition, attrs, CallbackKind.Deserialize, isBefore: true);
-            var onAfter = MemberExplorer.FindCallback(definition, attrs, CallbackKind.Deserialize, isBefore: false);
-            var callbacks = new List<CallbackInfo>();
-            if (beforeSerialize != null) callbacks.Add(beforeSerialize);
-            if (afterSerialize != null) callbacks.Add(afterSerialize);
-            if (onBefore != null) callbacks.Add(onBefore);
-            if (onAfter != null) callbacks.Add(onAfter);
-            bool needsCerasField = definition.IsReferenceType
-                || (beforeSerialize != null && beforeSerialize.ParameterKind == CallbackParameterKind.Serializer)
-                || (afterSerialize != null && afterSerialize.ParameterKind == CallbackParameterKind.Serializer)
-                || (onBefore != null && onBefore.ParameterKind == CallbackParameterKind.Serializer)
-                || (onAfter != null && onAfter.ParameterKind == CallbackParameterKind.Serializer);
-            var accessors = new AccessorEmitter(compilation, context.ReportDiagnostic, definition, members, bestCtor, callbacks.Count > 0 ? callbacks : null);
+            var callbacks = MemberExplorer.FindCallbacks(definition, attrs);
+            var beforeSerialize = callbacks.BeforeSerialize;
+            var afterSerialize = callbacks.AfterSerialize;
+            var onBefore = callbacks.BeforeDeserialize;
+            var onAfter = callbacks.AfterDeserialize;
+            bool needsCerasField = callbacks.NeedsCerasField(definition.IsReferenceType);
+            var accessors = new AccessorEmitter(compilation, context.ReportDiagnostic, definition, members, bestCtor, callbacks.Any ? callbacks.ToList() : null);
 
             sb.AppendLine($"    internal class {baseName}{typeParams} : global::Ceras.Formatters.FormatterBase<{typeFqn}>{constraints}");
             sb.AppendLine("    {");

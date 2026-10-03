@@ -988,6 +988,69 @@ namespace Ceras.SourceGenerator
         /// runtime instead.
         /// </para>
         /// </summary>
+        /// <summary>
+        /// The four serialization callbacks of a type, found once so both emitters agree on them.
+        /// </summary>
+        public readonly struct CallbackSet
+        {
+            public readonly CallbackInfo? BeforeSerialize;
+            public readonly CallbackInfo? AfterSerialize;
+            public readonly CallbackInfo? BeforeDeserialize;
+            public readonly CallbackInfo? AfterDeserialize;
+
+            public CallbackSet(CallbackInfo? beforeSerialize, CallbackInfo? afterSerialize,
+                CallbackInfo? beforeDeserialize, CallbackInfo? afterDeserialize)
+            {
+                BeforeSerialize = beforeSerialize;
+                AfterSerialize = afterSerialize;
+                BeforeDeserialize = beforeDeserialize;
+                AfterDeserialize = afterDeserialize;
+            }
+
+            /// <summary>Whether any callback is present at all.</summary>
+            public bool Any => BeforeSerialize != null || AfterSerialize != null
+                || BeforeDeserialize != null || AfterDeserialize != null;
+
+            /// <summary>Every callback present, for <see cref="AccessorEmitter"/> to declare access for.</summary>
+            public List<CallbackInfo> ToList()
+            {
+                var list = new List<CallbackInfo>();
+                if (BeforeSerialize != null) list.Add(BeforeSerialize);
+                if (AfterSerialize != null) list.Add(AfterSerialize);
+                if (BeforeDeserialize != null) list.Add(BeforeDeserialize);
+                if (AfterDeserialize != null) list.Add(AfterDeserialize);
+                return list;
+            }
+
+            /// <summary>
+            /// Whether the generated formatter needs a <c>_ceras</c> field: a reference type always
+            /// does (it registers the instance and, for a deferred [OnAfterDeserialize], enqueues
+            /// it), and a value type does only when a callback takes the serializer.
+            /// </summary>
+            public bool NeedsCerasField(bool isReferenceType)
+                => isReferenceType || TakesSerializer(BeforeSerialize) || TakesSerializer(AfterSerialize)
+                    || TakesSerializer(BeforeDeserialize) || TakesSerializer(AfterDeserialize);
+
+            static bool TakesSerializer(CallbackInfo? cb) => cb != null && cb.ParameterKind == CallbackParameterKind.Serializer;
+        }
+
+        /// <summary>
+        /// Finds the four serialization callbacks of <paramref name="type"/>.
+        /// <para>
+        /// Both emitters need all four, plus the same answer to "does this formatter need a
+        /// <c>_ceras</c> field", and each used to assemble that from the same four lookups. The
+        /// generic emitter assembles it per <em>definition</em> (the open template is emitted once
+        /// and shared by every closure) and the robust emitter per concrete type, so neither
+        /// call site is wrong — but the assembly is one question with one answer.
+        /// </para>
+        /// </summary>
+        public static CallbackSet FindCallbacks(INamedTypeSymbol type, AttributeBag attrs)
+            => new CallbackSet(
+                FindCallback(type, attrs, CallbackKind.Serialize, isBefore: true),
+                FindCallback(type, attrs, CallbackKind.Serialize, isBefore: false),
+                FindCallback(type, attrs, CallbackKind.Deserialize, isBefore: true),
+                FindCallback(type, attrs, CallbackKind.Deserialize, isBefore: false));
+
         public static void ReportUnsupportedCallbacks(
             SourceProductionContext context, INamedTypeSymbol type, AttributeBag attrs)
         {
