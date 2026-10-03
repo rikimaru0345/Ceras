@@ -345,8 +345,36 @@ namespace Ceras.Formatters {
 		/// reader; removal is said because it is what actually happened - the entry never existed
 		/// before the preparation that is being unwound, and leaving a null behind would grow the
 		/// dictionary with keys whose value means "not built yet".
+		/// <para>
+		/// <b>Two places hold a dispatcher, not one.</b> <see cref="_selfEntry"/> is the cache the
+		/// ref-perf work added: the answer for <c>typeof(T)</c> itself, kept beside the dictionary so
+		/// the common case costs a field read instead of a hash lookup. Taking the key out of
+		/// <c>_dispatchers</c> therefore leaves that one behind, and leaving it behind is the bug this
+		/// closes: <see cref="GetOrCreateSelfEntry"/> returns a non-null <c>_selfEntry</c> without ever
+		/// asking the dictionary, so the next write through this formatter would use a dispatcher built
+		/// over a formatter whose preparation had already been abandoned - and would write, where the
+		/// refusal the rollback is unwinding says it must refuse again.
+		/// </para>
+		/// <para>
+		/// It is reachable, which the rollback's own note ("the entries are built by a write or a read,
+		/// never by a preparation") did not allow for: a factory installed through
+		/// <c>OnResolveFormatter</c> is handed the serializer, so a formatter's <c>Initialize</c> can
+		/// legitimately run a nested public <c>Serialize</c> on it. That nested write publishes the
+		/// self entry while the outer preparation is still in flight.
+		/// </para>
+		/// <para>
+		/// Only the self entry is cleared, and only for its own type. <see cref="_selfBanned"/> is
+		/// deliberately left alone: a ban verdict is a pure function of the type, answered from a
+		/// static list built in the static constructor, so there is nothing about it that a failed
+		/// preparation could have made stale - and it is the answer that produced the refusal in the
+		/// first place.
+		/// </para>
 		/// </summary>
-		void IDispatcherEntryCache.ForgetDispatcherEntry(Type runtimeType) => _dispatchers.Remove(runtimeType);
+		void IDispatcherEntryCache.ForgetDispatcherEntry(Type runtimeType)
+		{
+			_dispatchers.Remove(runtimeType);
+			if (ReferenceEquals(runtimeType, typeof(T))) _selfEntry = null;
+		}
 
 		
 		// The dependency is stated on this method because it is the only place
