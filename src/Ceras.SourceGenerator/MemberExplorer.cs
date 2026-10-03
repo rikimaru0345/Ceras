@@ -657,14 +657,9 @@ namespace Ceras.SourceGenerator
 
                 foreach (var p in ctor.Parameters)
                 {
-                    string normParam = NormalizeName(p.Name);
-                    var match = members.FirstOrDefault(m => {
-                        if (NormalizeName(m.Name) == normParam) return true;
-                        // StableName is the property name for auto-property backing fields (e.g. "Position"
-                        // for "<Position>k__BackingField"), so this correctly matches inherited properties.
-                        if (NormalizeName(m.StableName) == normParam) return true;
-                        return false;
-                    });
+                    // Existence is the whole question here, so the shared rule answers it: if a
+                    // parameter matched nothing, the emitters would hand it its declared default.
+                    var match = FindMemberForParameter(p, members);
                     if (match == null && !p.HasExplicitDefaultValue)
                     {
                         context.ReportDiagnostic(Diagnostic.Create(Diag.CerasConstructorParamMismatch, p.Locations.FirstOrDefault(), p.Name, type.Name));
@@ -850,14 +845,9 @@ namespace Ceras.SourceGenerator
                 bool allMatch = true;
                 foreach (var p in c.Parameters)
                 {
-                    string normParam = NormalizeName(p.Name);
-                    bool hasMatch = members.Any(m => {
-                        if (NormalizeName(m.Name) == normParam) return true;
-                        if (NormalizeName(m.StableName) == normParam) return true;
-                        return false;
-                    });
-
-                    if (!hasMatch)
+                    // Existence is the whole question here, so the shared rule answers it: this is
+                    // the same matching the emitters will do when they build the argument list.
+                    if (FindMemberForParameter(p, members) == null)
                     {
                         allMatch = false;
                         break;
