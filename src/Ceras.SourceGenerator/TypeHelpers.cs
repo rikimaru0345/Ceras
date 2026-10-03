@@ -830,6 +830,112 @@ namespace Ceras.SourceGenerator {
 		}
 
 		/// <summary>
+		/// Could the runtime select <c>ReinterpretArrayFormatter&lt;T&gt;</c> for a
+		/// one-dimensional array over <paramref name="elementType"/>? That is the
+		/// question a generated formatter's member field type has to be right about,
+		/// because the answer is a *configuration* decision the generator cannot know:
+		/// the runtime blits the array only when the serializer is a raw one with
+		/// <c>UseReinterpretFormatter</c> on <em>and</em>
+		/// <c>ReflectionHelper.IsBlittableType</c> accepts the element type, and
+		/// writes it element by element through <c>ArrayFormatter&lt;T&gt;</c> on
+		/// every other config.
+		/// <para>
+		/// This is deliberately an over-approximation of that rule, not a copy of it.
+		/// The half a compilation cannot decide is whether the element's memory image
+		/// <em>is</em> its member-by-member encoding — the member order, padding and
+		/// width half of <c>MemberLayoutMatchesMemoryImage</c> — and a "yes" for a
+		/// type the runtime would refuse costs one interface dispatch per array and
+		/// nothing else: the runtime then falls back to <c>ArrayFormatter&lt;T&gt;</c>
+		/// on every config, so the field ends up holding exactly the formatter it
+		/// would have held had it been named concretely. A "no" for a type the runtime
+		/// would blit is the defect this predicate exists to prevent: the generated
+		/// formatter would name <c>ArrayFormatter&lt;T&gt;</c>, and injection would
+		/// refuse to fill it with the sibling <c>ReinterpretArrayFormatter&lt;T&gt;</c>
+		/// ("Injection mismatch"). What is excluded is therefore every type the runtime
+		/// rule refuses <em>unconditionally</em> — reference types (another array
+		/// included), pointers and pointer-sized integers (their image is not a
+		/// portable encoding), <c>decimal</c> (its CLR field order disagrees with its
+		/// encoding), <c>Nullable&lt;T&gt;</c> (Ceras keeps explicit control over
+		/// nullables), a type with open parameters (not a real type yet), an
+		/// auto-layout struct (no layout to blit), and any struct holding a reference,
+		/// a fixed buffer or a <c>MarshalAs</c> field (the runtime refuses all three,
+		/// and a fixed buffer's image is shorter than its payload by the buffer's
+		/// declared length) — while every enum, primitive and <c>Guid</c> is included,
+		/// because the runtime blits all of those.
+		/// </para>
+		/// <para>
+		/// Only instance fields are walked, which is what the runtime's
+		/// <c>GetAllDataMembers</c> asks as well, and the recursion terminates because
+		/// a struct cannot hold a field of its own type.
+		/// </para>
+		/// </summary>
+		public static bool ArrayElementMayBeReinterpreted(ITypeSymbol elementType)
+		{
+			// An array over a reference type is never blitted, and neither is an open
+			// type parameter (each closed instantiation's element is asked when that
+			// closure is emitted, and the generic emitter does not use this at all).
+			if (elementType is not INamedTypeSymbol named || !named.IsValueType) return false;
+			if (named.TypeKind == TypeKind.Enum) return true;   // the runtime blits every enum
+
+			switch (named.SpecialType)
+			{
+				case SpecialType.System_Decimal:  // field order disagrees with its encoding
+				case SpecialType.System_IntPtr:   // an image whose width is not portable
+				case SpecialType.System_UIntPtr:
+					return false;
+				case SpecialType.System_Boolean:
+				case SpecialType.System_Byte:
+				case SpecialType.System_SByte:
+				case SpecialType.System_Char:
+				case SpecialType.System_Int16:
+				case SpecialType.System_UInt16:
+				case SpecialType.System_Int32:
+				case SpecialType.System_UInt32:
+				case SpecialType.System_Int64:
+				case SpecialType.System_UInt64:
+				case SpecialType.System_Single:
+				case SpecialType.System_Double:
+					return true;
+			}
+			// The runtime's one composite exemption: a Guid's encoding is its memory
+			// image, whatever order its eleven private fields sort in.
+			if (named.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) == "global::System.Guid") return true;
+
+			if (IsOpenType(named)) return false;
+			if (named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T) return false;
+
+			// [StructLayout(LayoutKind.Auto)] is the one layout the runtime refuses to
+			// blit; a struct without the attribute is sequential, which the CLR lays
+			// out in declaration order. LayoutKind is the constructor's first argument
+			// and an enum, so it converts to its underlying value whichever way Roslyn
+			// hands it over.
+			foreach (var attr in named.GetAttributes())
+			{
+				if (attr.AttributeClass?.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)
+						!= "global::System.Runtime.InteropServices.StructLayoutAttribute") continue;
+				var kind = attr.ConstructorArguments.FirstOrDefault().Value;
+				if (kind != null && Convert.ToInt64(kind) == 0) return false;   // LayoutKind.Auto
+			}
+
+			foreach (var member in named.GetMembers())
+			{
+				if (member is not IFieldSymbol field || field.IsStatic) continue;
+				if (field.IsFixedSizeBuffer) return false;
+				if (HasAttributeFqn(field, "global::System.Runtime.InteropServices.MarshalAsAttribute")) return false;
+				if (!ArrayElementMayBeReinterpreted(field.Type)) return false;
+			}
+			return true;
+		}
+
+		static bool HasAttributeFqn(ISymbol symbol, string fqn)
+		{
+			foreach (var attr in symbol.GetAttributes())
+				if (attr.AttributeClass?.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) == fqn)
+					return true;
+			return false;
+		}
+
+		/// <summary>
 		/// True when the type still contains type parameters (an open generic definition such as
 		/// <c>Foo&lt;T&gt;</c>, or a partially constructed nested type). Formatters are only generated for
 		/// closed instantiations; an open definition has no nameable non-generic formatter type.

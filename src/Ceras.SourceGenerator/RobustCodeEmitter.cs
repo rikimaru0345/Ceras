@@ -58,17 +58,27 @@ namespace Ceras.SourceGenerator {
 				string fieldName = MakeFormatterFieldName(m.Type);
 				if (!seenFieldNames.Add(fieldName)) continue;
 
+				// A config-dependent array member (see ConfigDependentArrayFieldType) is
+				// emitted as IFormatter<T[]> with [CerasNoReference] beside it: the
+				// attribute asks injection for the *specific* formatter the current config
+				// selects, rather than the ReferenceFormatter<T[]> wrapper an IFormatter<T>
+				// field otherwise gets. The concrete ArrayFormatter<T> field this replaces
+				// held exactly that specific formatter - a wrapper would put a reference
+				// marker in front of the array, which no generated formatter writes today,
+				// so every config that worked before keeps its bytes.
+				bool injectSpecificFormatter = ConfigDependentArrayFieldType(m.Type) != null;
 				string concreteFormatterType = ResolveConcreteFormatterType(context, type, m, attrs, generatedFormatterTypes, discoveredTypes, noFormatterReason);
+				if (injectSpecificFormatter)
+					sb.AppendLine("        [global::Ceras.Formatters.CerasNoReference]");
 				sb.AppendLine("        [global::Ceras.Formatters.CerasInject]");
 				sb.AppendLine($"        {concreteFormatterType} {fieldName};");
 			}
 			sb.AppendLine();
 
-			// --- Initialize --------------------------------------------------------
-			sb.AppendLine("        protected override void Initialize()");
-			sb.AppendLine("        {");
-			sb.AppendLine("        }");
-			sb.AppendLine();
+			// No Initialize override is emitted: FormatterBase already has an empty one, and the
+			// serializer finds "Initialize" by name with Instance|NonPublic, which returns an inherited
+			// protected method. An empty override here was a no-op that only added a method to every
+			// generated formatter.
 
 			// --- Schema descriptor --------------------------------------------------
 			WriteSchemaDescriptor(sb, type, members, attrs);
@@ -174,7 +184,14 @@ namespace Ceras.SourceGenerator {
 						// type; collections
 						// clear+refill; arrays reuse only on exact length; null sets null; aliases resolve
 						// through the object cache. Members that cannot be read start from default.
-						string initial = (m.Type.IsReferenceType && MemberExplorer.CanReadMember(m))
+						//
+						// This must NOT be gated on m.Type.IsReferenceType: a *value-type* member holds
+						// references of its own, and its formatter seeds those from the local it was
+						// handed — so `default` here silently discards the List/array the caller's struct
+						// already holds and allocates a fresh one instead. Seeding is harmless for the
+						// members that overwrite the local wholesale; the ones that only overwrite their
+						// reference fields are exactly the ones that need it.
+						string initial = MemberExplorer.CanReadMember(m)
 							? accessors.MemberReadExpression(m, "value")
 							: "default";
 						sb.AppendLine($"                {memberTypeFqn} {localName} = {initial};");
@@ -448,6 +465,30 @@ namespace Ceras.SourceGenerator {
 			return discoveredTypes.Contains(named) && !IsWellKnownType(named, attrs) && !IsCollectionType(named);
 		}
 
+		/// <summary>
+		/// The field type for an array member whose formatter the <em>config</em>
+		/// selects, or null for every other member - which keeps the concrete
+		/// <c>ArrayFormatter&lt;T&gt;</c> field and its direct call. That is a
+		/// rank-1 array over an element type the raw path may blit
+		/// (<see cref="TypeHelpers.ArrayElementMayBeReinterpreted"/>): the runtime
+		/// installs <c>ReinterpretArrayFormatter&lt;T&gt;</c> for it on a raw config
+		/// with <c>UseReinterpretFormatter</c> on and <c>ArrayFormatter&lt;T&gt;</c>
+		/// everywhere else, so a field naming either concrete class cannot be filled
+		/// on one of the configs. Called from both places that decide the field - the
+		/// type here and the [CerasNoReference] question in the field loop - so the
+		/// two cannot disagree. Array members never reach <c>ResolveConcreteFormatterType</c>
+		///'s CASE B fallback (an <c>IArrayTypeSymbol</c> is not an
+		/// <c>INamedTypeSymbol</c>, so <c>RequiresGeneratedFormatter</c> declines
+		/// them), which is why one predicate answer is enough for both.
+		/// </summary>
+		static string? ConfigDependentArrayFieldType(ITypeSymbol type)
+		{
+			if (type is not IArrayTypeSymbol { Rank: 1 } arr) return null;
+			if (!ArrayElementMayBeReinterpreted(arr.ElementType)) return null;
+			string typeFqn = type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+			return $"global::Ceras.Formatters.IFormatter<{typeFqn}>";
+		}
+
 		static string GetConcreteFormatterType(ITypeSymbol type, bool isMonomorphic, AttributeBag attrs) {
 			string typeFqn = type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
 			switch (type.SpecialType) {
@@ -502,6 +543,23 @@ namespace Ceras.SourceGenerator {
 			}
 
 			if (type is IArrayTypeSymbol arr) {
+				// The one member whose formatter the *config* selects: a raw serializer
+				// with UseReinterpretFormatter on installs ReinterpretArrayFormatter<T> for
+				// an array over a type it may blit, every other config ArrayFormatter<T>,
+				// and the two are siblings - neither is assignable to the other. Naming
+				// either class here made the default Fast config fail injection outright
+				// ("Injection mismatch for Int32[]: expected ArrayFormatter`1 but got
+				// ReinterpretArrayFormatter`1"), because a compile-time generator cannot
+				// know which one the runtime will pick. The field is emitted as the
+				// formatter interface instead - the same trade the value-type member above
+				// already makes - and [CerasNoReference] beside it (see the field loop)
+				// keeps injection on the specific formatter, so the bytes of every config
+				// that worked before are unchanged and the default Fast config now takes
+				// the blit path. Rank 2+ keeps the concrete field: the generator refuses
+				// a multidimensional array member (CERAS027), so this branch is rank-1-only
+				// whatever the symbol says.
+				string? widened = ConfigDependentArrayFieldType(type);
+				if (widened != null) return widened;
 				string elemFqn = arr.ElementType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
 				return $"global::Ceras.Formatters.ArrayFormatter<{elemFqn}>";
 			}

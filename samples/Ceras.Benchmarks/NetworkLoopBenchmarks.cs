@@ -26,6 +26,7 @@ namespace Ceras.Benchmarks
     /// </para>
     /// </summary>
     [MemoryDiagnoser]
+    [BenchmarkCategory("Network", "Loop")]
     public class NetworkLoopBenchmarks
     {
         GameplayLoopHarness _loop;

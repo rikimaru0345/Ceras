@@ -4,6 +4,8 @@ namespace Ceras.Formatters
     using System.Buffers;
     using System.Collections.Generic;
     using System.Reflection;
+    using System.Runtime.CompilerServices;
+    using System.Runtime.InteropServices;
     using Helpers;
 
     public sealed class ArrayFormatter<TItem> : FormatterBase<TItem[]>
@@ -94,8 +96,36 @@ namespace Ceras.Formatters
                 SerializerBinary.WriteUInt32(writer, (uint)baseAr.GetLength(d));
 
             var f = _itemFormatter;
-            foreach (var item in baseAr)
-                f.Serialize(writer, (TItem)item);
+            foreach (var item in Elements(baseAr))
+                f.Serialize(writer, item);
+        }
+
+        /// <summary>
+        /// The array's elements as a span, in the order <c>foreach</c> over the <see cref="Array"/> used
+        /// to visit them: row-major, last dimension fastest. That is the order the wire format already
+        /// stores, so the bytes are unchanged — what changes is that the elements are no longer boxed to
+        /// get them out.
+        /// <para>
+        /// A multidimensional array's storage is one flat block in exactly that order, so a span over it
+        /// is the walk. The reinterpret is safe for any <typeparamref name="TItem"/>: the block holds
+        /// <c>baseAr.Length</c> elements of the array's own element type, which is <c>TItem</c> — the
+        /// formatter is only ever bound to the element type of the arrays handed to it (see
+        /// <c>CollectionFormatterResolver</c>), and a reference-type element is a reference slot like any
+        /// other, so the GC still tracks it through the array itself.
+        /// </para>
+        /// <para>
+        /// A zero-length array yields an empty span rather than a null reference to dereference: the CLR
+        /// returns a null data reference for an array with no elements.
+        /// </para>
+        /// </summary>
+        static Span<TItem> Elements(Array ar)
+        {
+            if (ar.Length == 0)
+                return Span<TItem>.Empty;
+
+            return MemoryMarshal.CreateSpan(
+                ref Unsafe.As<byte, TItem>(ref MemoryMarshal.GetArrayDataReference(ar)),
+                ar.Length);
         }
 
         public override void Deserialize(ref SequenceReader<byte> reader, ref Array baseAr)
@@ -137,32 +167,19 @@ namespace Ceras.Formatters
 
             baseAr = Array.CreateInstance(typeof(TItem), dimensionSizes);
 
-            var indices = new int[dimensions];
-            ReadArrayEntry(ref reader, _itemFormatter, baseAr, indices, dimensionSizes, 0);
-        }
-
-        static void ReadArrayEntry(ref SequenceReader<byte> reader, IFormatter<TItem> formatter, Array array, int[] index, int[] dimensionSizes, int depth)
-        {
-            var max = dimensionSizes[depth];
-            if (depth == dimensionSizes.Length - 1)
+            // Written straight into the array's own storage rather than through Array.SetValue per
+            // element: SetValue takes an object, so a value-type element was boxed on the way in exactly
+            // as it had been boxed on the way out. The elements are a flat row-major block (Elements), so
+            // a sequential write visits the same slots the recursive index walk did, in the same order.
+            var elements = Elements(baseAr);
+            var f = _itemFormatter;
+            for (int i = 0; i < elements.Length; i++)
             {
-                for (int i = 0; i < max; i++)
-                {
-                    index[depth] = i;
-                    // Seeded with default! like every other element read in this file: the out parameter
-                    // of the item formatter is not nullable, and a null element is a value it handles.
-                    TItem val = default!;
-                    formatter.Deserialize(ref reader, ref val);
-                    array.SetValue(val, index);
-                }
-            }
-            else
-            {
-                for (int i = 0; i < max; i++)
-                {
-                    index[depth] = i;
-                    ReadArrayEntry(ref reader, formatter, array, index, dimensionSizes, depth + 1);
-                }
+                // Seeded with default! like every other element read in this file: the out parameter of
+                // the item formatter is not nullable, and a null element is a value it handles.
+                TItem val = default!;
+                f.Deserialize(ref reader, ref val);
+                elements[i] = val;
             }
         }
 

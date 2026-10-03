@@ -9,12 +9,23 @@ using Ceras.Generated;
 
 namespace Ceras.Benchmarks
 {
+    /// <summary>
+    /// The robust format's whole Save/Load surface on the fixed 64-node graph.
+    /// <para>
+    /// Every row here is in the <c>Robust</c> category. The second category, <c>Interpreter</c>, exists so
+    /// the one row that takes the migration path can be selected on its own: it runs a different reader,
+    /// so its number does not belong in the same table as the generated one. Run a subset with
+    /// <c>--roadmap-bench --anyCategories Robust</c> or <c>--anyCategories Interpreter</c>.
+    /// </para>
+    /// </summary>
     [MemoryDiagnoser]
+    [BenchmarkCategory("Robust", "Interpreter")]
     public class RobustSaveLoadBenchmarks
     {
         CerasRobustSerializer _serializer;
         BenchWorld _world;
         byte[] _bytes;
+        byte[] _interpreterBytes;
 
         [GlobalSetup]
         public void Setup()
@@ -22,6 +33,13 @@ namespace Ceras.Benchmarks
             _serializer = BenchData.Robust();
             _world = BenchData.MakeWorld();
             _bytes = _serializer.Save(_world, 1);
+            // Forced once, here, because the forcing is a full clone of the payload plus a CRC32 over
+            // it: doing it inside the benchmark body reported that preparation under the interpreter's
+            // name, and the clone's bytes dominated the allocation column. What is left in the body is
+            // the load itself, which is what the row is for. The bytes are identical to what
+            // ForceInterpreter(_bytes) would return per call, so the measurement is unchanged apart
+            // from the setup no longer being counted.
+            _interpreterBytes = BenchData.ForceInterpreter(_bytes);
         }
 
         /// <summary>
@@ -59,10 +77,16 @@ namespace Ceras.Benchmarks
         public BenchWorld Robust_Load() => _serializer.Load<BenchWorld>(_bytes, 1);
 
         [Benchmark]
-        public BenchWorld Robust_Load_Interpreter() => _serializer.Load<BenchWorld>(BenchData.ForceInterpreter(_bytes), 1);
+        public BenchWorld Robust_Load_Interpreter() => _serializer.Load<BenchWorld>(_interpreterBytes, 1);
     }
 
+    /// <summary>
+    /// The transient (raw) format on the two message shapes a networked game actually sends: a small
+    /// struct and a string-bearing message. <c>Network</c>, so <c>--anyCategories Network</c> selects
+    /// every transient-transport row across this project in one run.
+    /// </summary>
     [MemoryDiagnoser]
+    [BenchmarkCategory("Network")]
     public class NetworkTransientBenchmarks
     {
         CerasFastSerializer _serializer;
@@ -92,7 +116,13 @@ namespace Ceras.Benchmarks
         public BenchChat Network_DecodeChatString() => _serializer.Deserialize<BenchChat>(_chatBytes);
     }
 
+    /// <summary>
+    /// What a serializer costs to build, and what the game's per-operation construction pattern costs
+    /// against reusing one. <c>ColdInit</c>, because these are startup numbers: none of them says anything
+    /// about steady-state throughput, which is what the other categories are for.
+    /// </summary>
     [MemoryDiagnoser]
+    [BenchmarkCategory("ColdInit")]
     public class ColdInitBenchmarks
     {
         [Benchmark]
@@ -132,6 +162,12 @@ namespace Ceras.Benchmarks
         /// <c>--roadmap-bench --filter *NetworkLoop*</c> for the gameplay message loop, whose
         /// deterministic table is the <c>--network-loop</c> mode.
         /// </summary>
+        /// <para>
+        /// The classes carry categories so a subset can be selected with BenchmarkDotNet's own
+        /// <c>--anyCategories</c>: <c>Robust</c>, <c>Network</c>, <c>Loop</c>, <c>ColdInit</c>,
+        /// <c>Interpreter</c>, <c>SizeSweep</c>, <c>StreamApi</c>, and <c>ServerGC</c> for the opt-in
+        /// class below. <c>--roadmap-bench --list flat</c> prints the names without running anything.
+        /// </para>
         public static void RunBenchmarkDotNet(string[] args = null)
         {
             BenchmarkSwitcher.FromTypes(new[]
@@ -141,6 +177,10 @@ namespace Ceras.Benchmarks
                 typeof(ColdInitBenchmarks),
                 typeof(NetworkLoopBenchmarks),
                 typeof(BulkPrimitiveSaveBenchmarks),
+                typeof(SizeSweepBenchmarks),
+                typeof(ArraySizeSweepBenchmarks),
+                typeof(StreamApiBenchmarks),
+                typeof(ServerGcBenchmarks),
             }).Run(args);
         }
 

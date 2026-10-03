@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -1812,6 +1813,36 @@ namespace Ceras.Format
             SkipValue(underlying, ref reader);
         }
 
+        /// Whether reading a member of this declared type can reuse anything a seed taken from the
+        /// caller's instance would carry.
+        /// <para>
+        /// A value type with no reference field is overwritten whole by every reader that can reach it:
+        /// <see cref="WalkValue"/>'s leaf cases rebuild it from the payload, <c>NullableFormatter</c> and
+        /// <c>KeyValuePairFormatter</c> start their locals at <c>default</c>, and
+        /// <see cref="ReadUserTypeInstance"/> reads a struct's own members into the seeded instance —
+        /// which for a struct made only of scalars is the same as reading them into a fresh one. So a
+        /// seed there cannot survive, and <see cref="FieldInfo.GetValue"/> would be a box per such member
+        /// for no outcome — and they are the bulk of a real save's members (<c>int</c>, <c>DateTime</c>,
+        /// <c>decimal</c>, …).
+        /// </para>
+        /// <para>
+        /// A value type that does contain a reference is exactly the case the seed exists for: that is
+        /// how <c>Load(ref existing)</c> reuses the <c>List</c>/array/string a caller's struct already
+        /// holds instead of dropping it for a fresh one (see <c>StructMemberReuseTests</c>).
+        /// </para>
+        /// <para>
+        /// Cached per type because the answer is a property of the runtime type layout — which cannot
+        /// change while the process runs — while asking for it costs a <see cref="MethodInfo.Invoke"/>. A
+        /// reference type always answers true.
+        /// </para>
+        static bool CanReuseSeed(Type fieldType)
+            => _canHoldReferences.GetOrAdd(fieldType, static t =>
+                (bool)_isReferenceOrContainsReferences.MakeGenericMethod(t).Invoke(null, null)!);
+
+        static readonly ConcurrentDictionary<Type, bool> _canHoldReferences = new ConcurrentDictionary<Type, bool>();
+        static readonly MethodInfo _isReferenceOrContainsReferences =
+            typeof(RuntimeHelpers).GetMethod(nameof(RuntimeHelpers.IsReferenceOrContainsReferences))!;
+
         /// <summary>
         /// Reads the fields of <paramref name="oldSchema"/> in payload order and applies them to
         /// <paramref name="target"/>.
@@ -1849,10 +1880,14 @@ namespace Ceras.Format
                 }
                 else
                 {
-                    // Seed a reference-typed member from its current value so Load(ref existing) reuses
-                    // it in place, exactly like the generated reader does. Value types always overwrite.
+                    // Seed a member from its current value so Load(ref existing) reuses it in place,
+                    // exactly like the generated reader does. "Value types always overwrite" is true of
+                    // the value itself and says nothing about what it *holds*: a struct member's own
+                    // members are read into the seeded instance (ReadUserTypeInstance), so skipping the
+                    // seed for a struct meant its List/array/string fields were read into a fresh,
+                    // uninitialized struct and the caller's instances were discarded.
                     object? existing = null;
-                    if (target != null && !mapping.NewField.FieldType.IsValueType)
+                    if (target != null && CanReuseSeed(mapping.NewField.FieldType))
                         existing = mapping.NewField.GetValue(target);
 
                     // An array-typed member is written by ArrayFormatter with no reference marker (the
