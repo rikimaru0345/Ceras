@@ -95,44 +95,11 @@ namespace Ceras.SourceGenerator
             sb.AppendLine("        {");
             MemberCodeEmitter.EmitDeserializePrologue(sb, accessors, definition, members, bestCtor, onBefore);
 
-            if (bestCtor != null && bestCtor.Parameters.Length > 0)
-            {
-                var args = string.Join(", ", bestCtor.Parameters.Select(p =>
-                {
-                    var match = MemberExplorer.FindMemberForParameter(p, members);
-                    return match != null
-                        ? accessors.CtorParameterModifier(p) + "l_" + SanitizeIdentifier(match.Name)
-                        : RobustCodeEmitter.FormatDefaultArgument(p);
-                }));
-                sb.AppendLine("                if (__ceras_fresh)");
-                sb.AppendLine("                {");
-                sb.AppendLine($"                    {accessors.CtorCallTarget}__ceras_ctor(value, {args});");
-                sb.AppendLine("                }");
-            }
-
-            foreach (var m in members)
-            {
-                string localName = "l_" + SanitizeIdentifier(m.Name);
-                accessors.WriteMemberSet(sb, m, "value", localName, 16);
-            }
-
-            if (onAfter != null)
-            {
-                if (definition.IsReferenceType)
-                    sb.AppendLine("                _ceras.EnqueueDeserializeCallback(value, __ceras_cb_after_invoke);");
-                else
-                    sb.AppendLine($"                {accessors.CallbackCallExpression(onAfter, "value", RobustCodeEmitter.CallbackArgument(onAfter, "_ceras"))};");
-            }
+            MemberCodeEmitter.EmitDeserializeEpilogue(sb, accessors, definition, members, bestCtor, onAfter);
             sb.AppendLine("        }");
             sb.AppendLine();
 
-            if (onAfter != null && definition.IsReferenceType)
-            {
-                string call = accessors.CallbackCallExpression(onAfter, "__target", RobustCodeEmitter.CallbackArgument(onAfter, "__ceras"));
-                sb.AppendLine("        static readonly global::System.Action<global::Ceras.CerasSerializer, object> __ceras_cb_after_invoke =");
-                sb.AppendLine($"            static (__ceras, __target) => {call};");
-                sb.AppendLine();
-            }
+            MemberCodeEmitter.EmitDeferredAfterDeserializeHelper(sb, accessors, definition, onAfter);
 
             accessors.EmitDeclarations(sb, namespaceHelpers);
 

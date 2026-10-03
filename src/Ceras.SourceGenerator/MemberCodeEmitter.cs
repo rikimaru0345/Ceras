@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using Microsoft.CodeAnalysis;
 using static Ceras.SourceGenerator.TypeHelpers;
@@ -155,6 +156,84 @@ namespace Ceras.SourceGenerator
                     sb.AppendLine($"                {fieldName}.Deserialize(ref reader, ref {localName});");
                 }
             }
+        }
+
+        /// <summary>
+        /// The back half of a generated <c>Deserialize</c>: invoking the constructor once every
+        /// member is in a local, writing the locals back, and running <c>[OnAfterDeserialize]</c>.
+        /// </summary>
+        public static void EmitDeserializeEpilogue(
+            StringBuilder sb,
+            AccessorEmitter accessors,
+            INamedTypeSymbol subject,
+            List<SerializedMember> members,
+            IMethodSymbol? bestCtor,
+            CallbackInfo? onAfter)
+        {
+            // Invoke the constructor (with parameters) now that all members were read into locals.
+            // Only when this dispatch actually produced a new instance: reusing an existing object
+            // must not run its constructor (or its field initializers) again.
+            if (bestCtor != null && bestCtor.Parameters.Length > 0)
+            {
+                var args = string.Join(", ", bestCtor.Parameters.Select(p =>
+                {
+                    var match = MemberExplorer.FindMemberForParameter(p, members);
+                    return match != null
+                        ? accessors.CtorParameterModifier(p) + "l_" + SanitizeIdentifier(match.Name)
+                        : RobustCodeEmitter.FormatDefaultArgument(p);
+                }));
+                sb.AppendLine("                if (__ceras_fresh)");
+                sb.AppendLine("                {");
+                sb.AppendLine($"                    {accessors.CtorCallTarget}__ceras_ctor(value, {args});");
+                sb.AppendLine("                }");
+            }
+
+            // Assign locals to members
+            foreach (var m in members)
+            {
+                string localName = "l_" + SanitizeIdentifier(m.Name);
+
+                // If it was a constructor parameter, it's already set (for classes).
+                // But for consistency and to handle readonly fields (via UnsafeAccessor), we write it anyway.
+                accessors.WriteMemberSet(sb, m, "value", localName, 16);
+            }
+
+            if (onAfter != null)
+            {
+                if (subject.IsReferenceType)
+                {
+                    // Defer graph-inspecting work until the whole root graph is populated.
+                    sb.AppendLine("                _ceras.EnqueueDeserializeCallback(value, __ceras_cb_after_invoke);");
+                }
+                else
+                {
+                    // A boxed struct copy cannot be deferred; run it once the value is fully read.
+                    sb.AppendLine($"                {accessors.CallbackCallExpression(onAfter, "value", RobustCodeEmitter.CallbackArgument(onAfter, "_ceras"))};");
+                }
+            }
+        }
+
+        /// <summary>
+        /// The static helper a reference type needs for its deferred <c>[OnAfterDeserialize]</c>.
+        /// <para>
+        /// Separate from <see cref="EmitDeserializeEpilogue"/> only because the two emitters emit
+        /// it at different points around the method's closing brace — the robust emitter follows its
+        /// <c>Deserialize</c> immediately, the generic one leaves a blank line first. That is where
+        /// the declaration goes, not what it is.
+        /// </para>
+        /// </summary>
+        public static void EmitDeferredAfterDeserializeHelper(
+            StringBuilder sb,
+            AccessorEmitter accessors,
+            INamedTypeSymbol subject,
+            CallbackInfo? onAfter)
+        {
+            if (onAfter == null || !subject.IsReferenceType) return;
+
+            string call = accessors.CallbackCallExpression(onAfter, "__target", RobustCodeEmitter.CallbackArgument(onAfter, "__ceras"));
+            sb.AppendLine("        static readonly global::System.Action<global::Ceras.CerasSerializer, object> __ceras_cb_after_invoke =");
+            sb.AppendLine($"            static (__ceras, __target) => {call};");
+            sb.AppendLine();
         }
     }
 }

@@ -117,51 +117,11 @@ namespace Ceras.SourceGenerator {
 			else {
 				MemberCodeEmitter.EmitDeserializePrologue(sb, accessors, type, members, bestCtor, onBefore);
 
-				// Invoke the constructor (with parameters) now that all members were read into locals.
-				// Only when this dispatch actually produced a new instance: reusing an existing object
-				// must not run its constructor (or its field initializers) again.
-				if (bestCtor != null && bestCtor.Parameters.Length > 0) {
-					var args = string.Join(", ", bestCtor.Parameters.Select(p => {
-						var match = MemberExplorer.FindMemberForParameter(p, members);
-						return match != null
-							? accessors.CtorParameterModifier(p) + "l_" + TypeHelpers.SanitizeIdentifier(match.Name)
-							: FormatDefaultArgument(p);
-					}));
-					sb.AppendLine("                if (__ceras_fresh)");
-					sb.AppendLine("                {");
-					sb.AppendLine($"                    {accessors.CtorCallTarget}__ceras_ctor(value, {args});");
-					sb.AppendLine("                }");
-				}
-
-				// Assign locals to members
-				foreach (var m in members) {
-					string safeName = TypeHelpers.SanitizeIdentifier(m.Name);
-					string localName = "l_" + safeName;
-
-					// If it was a constructor parameter, it's already set (for classes).
-					// But for consistency and to handle readonly fields (via UnsafeAccessor), we write it anyway.
-					accessors.WriteMemberSet(sb, m, "value", localName, 16);
-				}
-
-				if (onAfter != null) {
-					if (type.IsReferenceType) {
-						// Defer graph-inspecting work until the whole root graph is populated.
-						sb.AppendLine("                _ceras.EnqueueDeserializeCallback(value, __ceras_cb_after_invoke);");
-					}
-					else {
-						// A boxed struct copy cannot be deferred; run it once the value is fully read.
-						sb.AppendLine($"                {accessors.CallbackCallExpression(onAfter, "value", CallbackArgument(onAfter, "_ceras"))};");
-					}
-				}
+				MemberCodeEmitter.EmitDeserializeEpilogue(sb, accessors, type, members, bestCtor, onAfter);
 				sb.AppendLine("        }");
 			}
 
-			if (onAfter != null && type.IsReferenceType) {
-				string call = accessors.CallbackCallExpression(onAfter, "__target", CallbackArgument(onAfter, "__ceras"));
-				sb.AppendLine("        static readonly global::System.Action<global::Ceras.CerasSerializer, object> __ceras_cb_after_invoke =");
-				sb.AppendLine($"            static (__ceras, __target) => {call};");
-				sb.AppendLine();
-			}
+			MemberCodeEmitter.EmitDeferredAfterDeserializeHelper(sb, accessors, type, onAfter);
 
 			// --- Access Helpers (UnsafeAccessor / direct access) ---
 			accessors.EmitDeclarations(sb);
