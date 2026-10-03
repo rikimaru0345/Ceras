@@ -204,27 +204,7 @@ namespace Ceras.SourceGenerator {
 				// must not run its constructor (or its field initializers) again.
 				if (bestCtorForMapping != null && bestCtorForMapping.Parameters.Length > 0) {
 					var args = string.Join(", ", bestCtorForMapping.Parameters.Select(p => {
-						string normParam = NormalizeName(p.Name);
-						var match = members.FirstOrDefault(m => {
-							if (NormalizeName(m.Name) == normParam) return true;
-
-							ISymbol? symbol = null;
-							var curType = type;
-							while (curType != null) {
-								symbol = curType.GetMembers(m.Name).FirstOrDefault();
-								if (symbol != null) break;
-								curType = curType.BaseType;
-							}
-
-							if (symbol is IFieldSymbol field && field.IsImplicitlyDeclared && field.Name.EndsWith("k__BackingField")) {
-								var mRegex = System.Text.RegularExpressions.Regex.Match(field.Name, @"^<(.*)>k__BackingField$");
-								if (mRegex.Success && NormalizeName(mRegex.Groups[1].Value) == normParam)
-									return true;
-							}
-							if (symbol is IPropertySymbol prop && NormalizeName(prop.Name) == normParam)
-								return true;
-							return false;
-						});
+						var match = MemberExplorer.FindMemberForParameter(p, members);
 						return match != null
 							? accessors.CtorParameterModifier(p) + "l_" + TypeHelpers.SanitizeIdentifier(match.Name)
 							: FormatDefaultArgument(p);

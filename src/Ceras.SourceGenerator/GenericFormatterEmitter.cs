@@ -161,8 +161,7 @@ namespace Ceras.SourceGenerator
             {
                 var args = string.Join(", ", bestCtor.Parameters.Select(p =>
                 {
-                    string normParam = NormalizeName(p.Name);
-                    var match = members.FirstOrDefault(m => NormalizeName(m.Name) == normParam || NormalizeName(m.StableName) == normParam);
+                    var match = MemberExplorer.FindMemberForParameter(p, members);
                     return match != null
                         ? accessors.CtorParameterModifier(p) + "l_" + SanitizeIdentifier(match.Name)
                         : RobustCodeEmitter.FormatDefaultArgument(p);

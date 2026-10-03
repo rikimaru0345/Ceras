@@ -785,6 +785,42 @@ namespace Ceras.SourceGenerator
         public static bool NeedsAccessHelper(SerializedMember m) => GetAccessHelperRequirement(m) != AccessHelperRequirement.None;
 
         /// <summary>
+        /// The member a constructor parameter is handed, or <c>null</c> when nothing matches — in
+        /// which case the parameter gets its own declared default (a transient construction input).
+        /// <para>
+        /// Mirrors the migration reader's <c>MigrationPlan.FindMemberForParameter</c>, and must stay
+        /// a mirror of it: the two readers have to construct the same object from the same bytes.
+        /// </para>
+        /// <para>
+        /// Two ordered passes, names first and stable names only for whatever is left over, not one
+        /// combined pass over both. Two members can match one parameter — one by its own name, one
+        /// by its wire name — and a combined pass resolves in member order instead. That order is
+        /// <see cref="TypeHelpers.MemberSortKey"/>, which sorts by CLR name and deliberately ignores
+        /// the wire name, so the renamed member can sort ahead of the one that matches by name.
+        /// </para>
+        /// <para>
+        /// Matching the stable name is also what reaches an auto-property without a walk of the
+        /// type chain: <see cref="MakeMember"/> records the associated property's name as the
+        /// backing field's stable name, so <c>&lt;X&gt;k__BackingField</c> is found as "X". A walk
+        /// that recovers the property name from the field's own spelling instead would additionally
+        /// match a *renamed* property by a name the reader never sees, and hand the constructor a
+        /// value the migration reader does not.
+        /// </para>
+        /// </summary>
+        public static SerializedMember? FindMemberForParameter(IParameterSymbol parameter, List<SerializedMember> members)
+        {
+            string normParam = NormalizeName(parameter.Name);
+
+            foreach (var m in members)
+                if (NormalizeName(m.Name) == normParam) return m;
+
+            foreach (var m in members)
+                if (NormalizeName(m.StableName) == normParam) return m;
+
+            return null;
+        }
+
+        /// <summary>
         /// Finds the best constructor to use for serialization.
         /// Priority: Explicit [CerasConstructor] > Parameterless > Constructor with most matching parameters.
         /// </summary>
