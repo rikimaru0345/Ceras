@@ -57,18 +57,15 @@ namespace Ceras.SourceGenerator
             // early is better than silently dropping the later field. (CASE B does not apply here: the
             // field type is always the universal IFormatter<openType>, so no generated formatter type is
             // named at compile time and there is no broken reference to detect.)
-            ValidateFormatterFieldNameCollisions(context, definition, members);
-            var seen = new HashSet<string>();
-            foreach (var m in members)
-            {
-                if (IsFastPrimitive(m.Type)) continue;
-                string fieldName = MakeFormatterFieldName(m.Type);
-                if (!seen.Add(fieldName)) continue;
+            // IFormatter<openType> so injection resolves the right formatter per closed
+            // instantiation (reference wrappers included), and protected for inherited injection.
+            MemberCodeEmitter.EmitFormatterFields(sb, context, definition, members, m => {
                 string memberTypeFqn = m.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-                sb.AppendLine("        [global::Ceras.Formatters.CerasInject]");
-                sb.AppendLine($"        protected global::Ceras.Formatters.IFormatter<{memberTypeFqn}> {fieldName};");
-            }
-            sb.AppendLine();
+                return (sb2, fieldName) => {
+                    sb2.AppendLine("        [global::Ceras.Formatters.CerasInject]");
+                    sb2.AppendLine($"        protected global::Ceras.Formatters.IFormatter<{memberTypeFqn}> {fieldName};");
+                };
+            });
 
             // No Initialize override: FormatterBase already has an empty one and the serializer finds
             // "Initialize" by name with Instance|NonPublic, which returns an inherited protected method.

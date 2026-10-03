@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -60,6 +61,44 @@ namespace Ceras.SourceGenerator
 
             if (afterSerialize != null)
                 sb.AppendLine($"            {accessors.CallbackCallExpression(afterSerialize, "value", RobustCodeEmitter.CallbackArgument(afterSerialize, "_ceras"))};");
+        }
+
+        /// <summary>
+        /// The formatter fields: one per distinct member type, skipping the fast primitives the
+        /// accessors read and write inline.
+        /// <para>
+        /// The two emitters declare the *same* field names and run the *same* deduplication; they
+        /// differ in what each field is typed as and how visible it is. That is a strategy, not a
+        /// second copy of the mechanics, so it arrives as a callback: the robust emitter names the
+        /// concrete formatter the runtime will install (with <c>[CerasNoReference]</c> where the
+        /// choice is configuration-dependent, see <c>ConfigDependentArrayFieldType</c>), while the
+        /// generic emitter declares <c>IFormatter&lt;openType&gt;</c> and lets injection resolve it
+        /// per closed instantiation. Visibility differs for the same reason — the closed subclass
+        /// is a separate class, and injection only sees inherited non-private fields.
+        /// </para>
+        /// </summary>
+        public static void EmitFormatterFields(
+            StringBuilder sb,
+            SourceProductionContext context,
+            INamedTypeSymbol subject,
+            List<SerializedMember> members,
+            Func<SerializedMember, Action<StringBuilder, string>> emitFieldOf)
+        {
+            // CASE A: fail early if two distinct member types collapse to the same generated field
+            // name, before emitting either of them.
+            ValidateFormatterFieldNameCollisions(context, subject, members);
+
+            var seen = new HashSet<string>();
+            foreach (var m in members)
+            {
+                if (IsFastPrimitive(m.Type)) continue;
+
+                string fieldName = MakeFormatterFieldName(m.Type);
+                if (!seen.Add(fieldName)) continue;
+
+                emitFieldOf(m).Invoke(sb, fieldName);
+            }
+            sb.AppendLine();
         }
 
         /// <summary>

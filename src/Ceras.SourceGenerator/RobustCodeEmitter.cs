@@ -41,15 +41,7 @@ namespace Ceras.SourceGenerator {
 			sb.AppendLine();
 
 			// --- Formatter fields (one per distinct member type) -------------------
-			// CASE A: fail early if two distinct member types collapse to the same generated field name.
-			ValidateFormatterFieldNameCollisions(context, type, members);
-			var seenFieldNames = new HashSet<string>();
-			foreach (var m in members) {
-				if (TypeHelpers.IsFastPrimitive(m.Type)) continue;
-
-				string fieldName = MakeFormatterFieldName(m.Type);
-				if (!seenFieldNames.Add(fieldName)) continue;
-
+			MemberCodeEmitter.EmitFormatterFields(sb, context, type, members, m => {
 				// A config-dependent array member (see ConfigDependentArrayFieldType) is
 				// emitted as IFormatter<T[]> with [CerasNoReference] beside it: the
 				// attribute asks injection for the *specific* formatter the current config
@@ -60,12 +52,14 @@ namespace Ceras.SourceGenerator {
 				// so every config that worked before keeps its bytes.
 				bool injectSpecificFormatter = ConfigDependentArrayFieldType(m.Type) != null;
 				string concreteFormatterType = ResolveConcreteFormatterType(context, type, m, attrs, generatedFormatterTypes, discoveredTypes, noFormatterReason);
-				if (injectSpecificFormatter)
-					sb.AppendLine("        [global::Ceras.Formatters.CerasNoReference]");
-				sb.AppendLine("        [global::Ceras.Formatters.CerasInject]");
-				sb.AppendLine($"        {concreteFormatterType} {fieldName};");
-			}
-			sb.AppendLine();
+
+				return (sb2, fieldName) => {
+					if (injectSpecificFormatter)
+						sb2.AppendLine("        [global::Ceras.Formatters.CerasNoReference]");
+					sb2.AppendLine("        [global::Ceras.Formatters.CerasInject]");
+					sb2.AppendLine($"        {concreteFormatterType} {fieldName};");
+				};
+			});
 
 			// No Initialize override is emitted: FormatterBase already has an empty one, and the
 			// serializer finds "Initialize" by name with Instance|NonPublic, which returns an inherited
