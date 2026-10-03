@@ -194,15 +194,57 @@ namespace Ceras
 		/// The serialized bytes of <paramref name="obj"/>. Never null: the result is a fresh array
 		/// holding everything the write produced (an empty input produces an empty array, not null).
 		/// <para>
-		/// Convenient, and allocates once - the result. The working buffer is rented and returned
-		/// rather than allocated, so a caller that has not asked to manage a buffer does not pay for
-		/// one on every message. To avoid even that, rent a buffer from <see cref="CerasBufferPool"/>
+		/// Convenient, and allocates once - the result. The working buffer is this thread's
+		/// <see cref="_scratchBuffer"/>, so a caller that has not asked to manage a buffer pays
+		/// for neither a rental nor its bookkeeping on any message after the first on that thread.
+		/// To avoid even the result's allocation, rent a buffer from <see cref="CerasBufferPool"/>
 		/// once and use <see cref="Serialize{T}(T, ref byte[])"/>, which is the shape a per-frame
 		/// message loop wants and allocates nothing per message once the buffer is big enough.
 		/// </para>
 		/// </summary>
 		protected internal byte[] Serialize<T>(T obj)
 		{
+			// The scratch is per *thread*, not per serializer: it holds bytes for the
+			// duration of one write and nothing else, so any serializer on this thread
+			// can use it, and two of them cannot overlap on one thread.
+			if (!_scratchOutstanding)
+			{
+				var scratch = _scratchBuffer ??= new byte[DefaultBufferSize];
+				// Taken out of the slot for the duration of the call. A callback (or a
+				// formatter) that re-enters Serialize<T>(T) on this thread finds the slot
+				// empty and rents from the pool, so it cannot write over the buffer the
+				// outer call is still filling - which is what a scratch left in the slot
+				// through a nested call would do to the outer call's first bytes.
+				_scratchBuffer = null;
+				_scratchOutstanding = true;
+				try
+				{
+					int offset = 0;
+					SerializeInto(obj, ref scratch, ref offset, bufferIsPooled: false);
+					return scratch[..offset];
+				}
+				finally
+				{
+					_scratchOutstanding = false;
+					// The scratch is kept only while it is still this thread's own
+					// array. A message that outgrew it was written into a larger
+					// array the growth path rented - a caller-owned buffer grows
+					// into a pool rental (see SerializerBinary.ExpandBuffer) - so
+					// that array is handed straight back here: no rental stays
+					// outstanding on this thread, and the next message starts from
+					// a fresh default-sized scratch. That is also the cap on what a
+					// thread keeps: nothing larger than the default size is ever
+					// pinned here, so a one-off huge message cannot leave a huge
+					// buffer behind for the rest of the session. A message that
+					// regularly outgrows the default size belongs on the pooled
+					// path, which keeps one buffer of the size it needs.
+					if (CerasBufferPool.IsRental(scratch)) CerasBufferPool.Return(scratch);
+					else _scratchBuffer = scratch;
+				}
+			}
+
+			// A nested call: the scratch is with the outer call, so this one rents,
+			// exactly as this overload always did.
 			byte[] buffer = CerasBufferPool.Rent(DefaultBufferSize);
 			try
 			{
@@ -215,6 +257,12 @@ namespace Ceras
 				CerasBufferPool.Return(buffer);
 			}
 		}
+
+		[ThreadStatic]
+		static byte[]? _scratchBuffer;
+
+		[ThreadStatic]
+		static bool _scratchOutstanding;
 
 		/// <summary>Working-buffer size for the write path before it has to grow.</summary>
 		protected internal const int DefaultBufferSize = 4096;
@@ -240,8 +288,7 @@ namespace Ceras
 		/// <para>
 		/// This is the allocation-free path for a message sent every frame: rent once, write many,
 		/// return once. Compared with <see cref="Serialize{T}(T)"/> it allocates nothing per message
-		/// once the buffer is big enough, where that overload allocates for the working buffer and the
-		/// result on every call.
+		/// once the buffer is big enough, where that overload allocates its result on every call.
 		/// </para>
 		/// </summary>
 		protected internal int Serialize<T>(T obj, ref byte[] buffer)
@@ -272,7 +319,6 @@ namespace Ceras
 		/// </summary>
 		protected internal int Serialize<T>(T obj, ref byte[] buffer, ref int offset)
 		{
-			int start = offset;
 			// Pooled: the contract for this overload is that the buffer is a rental, so growing it may
 			// return the replaced array. Checked here, at the door, rather than left to the first
 			// growth to discover - a caller's own array that happens to be big enough would otherwise
@@ -282,7 +328,26 @@ namespace Ceras
 			// one", which adopts nothing of the caller's.
 			CerasBufferPool.RequireRental(buffer, nameof(buffer));
 
-			var writer = RentWriter(buffer, offset, bufferIsPooled: true);
+			return SerializeInto(obj, ref buffer, ref offset, bufferIsPooled: true);
+		}
+
+		/// <summary>
+		/// The write itself, shared by the pooled <see cref="Serialize{T}(T, ref byte[], ref int)"/>
+		/// - whose caller has just checked that <paramref name="buffer"/> is a rental - and by
+		/// <see cref="Serialize{T}(T)"/>, whose per-thread scratch is deliberately *not* one.
+		/// <para>
+		/// <paramref name="bufferIsPooled"/> is what growth keys on: a pooled buffer is traded
+		/// for a larger rental and the replaced one goes back to the pool, while a caller's own
+		/// array is replaced by another caller's own array and nothing is handed to the pool at
+		/// all (see <see cref="SerializerBinary.EnsureCapacity"/>). That is the whole difference
+		/// between the two callers; the writer bookkeeping, the recursion entry and the read-back
+		/// are the same for both.
+		/// </para>
+		/// </summary>
+		int SerializeInto<T>(T obj, ref byte[] buffer, ref int offset, bool bufferIsPooled)
+		{
+			int start = offset;
+			var writer = RentWriter(buffer, offset, bufferIsPooled);
 			try
 			{
 				Serialize(writer, obj);
@@ -295,9 +360,10 @@ namespace Ceras
 				ReturnWriter(writer);
 			}
 
-			// Any growth already returned the arrays it replaced to the pool (ExpandBuffer does it, on
-			// the way through), so the caller is left holding exactly one pooled array, which is what
-			// makes a single Return at the end of their loop correct however many times the buffer grew.
+			// Any growth of a pooled buffer already returned the arrays it replaced to the pool
+			// (ExpandBuffer does it, on the way through), so a pooled caller is left holding
+			// exactly one pooled array, which is what makes a single Return at the end of their
+			// loop correct however many times the buffer grew.
 			return offset - start;
 		}
 

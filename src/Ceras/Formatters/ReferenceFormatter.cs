@@ -22,6 +22,35 @@ namespace Ceras.Formatters {
 		readonly IFormatter<Type> _typeFormatter;
 		readonly TypeDictionary<DispatcherEntry> _dispatchers = new TypeDictionary<DispatcherEntry>();
 
+		// The dispatcher for typeof(T) itself - the runtime type of every value whose
+		// type is exactly the declared slot type, which is the common case. It is
+		// GetOrCreateEntry(typeof(T)) remembered: the dictionary lookup is a hash, a
+		// bucket walk and a reference comparison per written value, and the answer for
+		// this one type cannot change once the entry is published (every field of a
+		// DispatcherEntry is readonly or is assigned exactly once, before publication).
+		// ReferenceFormatter_KnownSealedType<T> resolves this one formatter in its
+		// constructor, because a sealed T can never hold a different runtime type; this
+		// cache gives the general formatter the same answer for the same case, without
+		// that restriction.
+		//
+		// Set only from a fully built entry. GetOrCreateEntry publishes an entry only
+		// once every field is assigned and throws without publishing anything if
+		// building fails, so a failure here leaves this null - and the next value
+		// reaches the same refusal again instead of a half-built dispatcher with a
+		// null delegate in it.
+		DispatcherEntry? _selfEntry;
+
+		// The banned-type verdict for typeof(T), answered once. BannedTypes states
+		// that its verdict is a pure function of the type - every ban comes from a
+		// static list or from an attribute, and neither can change while the Type
+		// object is alive - so the answer for T is stable for the life of this
+		// formatter, and caching it returns the same answer BannedTypes' own per-Type
+		// cache returns on every hit. Only the self case is cached: a polymorphic
+		// value carries whatever runtime type the graph held, and those answers stay
+		// in BannedTypes' cache, which is where the first answer for any type is
+		// computed anyway.
+		bool _selfBanChecked, _selfBanned;
+
 		internal ReferenceFormatter(CerasSerializer ceras) {
 			_ceras = ceras;
 			if (typeof(T).IsStatic()) throw new InvalidOperationException("static");
@@ -51,6 +80,10 @@ namespace Ceras.Formatters {
 		public void Serialize(IBufferWriter<byte> writer, T value) {
 			if (ReferenceEquals(value, null)) { SerializerBinary.WriteUInt32Bias(writer, Null, Bias); return; }
 			var specificType = value.GetType();
+			// The case worth optimizing for: the runtime type is the declared slot
+			// type. Every guard below and the marker selection ask it, so it is
+			// computed once here rather than per ask.
+			bool isSelfType = ReferenceEquals(typeof(T), specificType);
 
 			// A polymorphic slot is the one position a multidimensional array cannot survive: the slot
 			// declares only a base type, so the concrete type is recorded as the type value written
@@ -70,7 +103,20 @@ namespace Ceras.Formatters {
 					$"a polymorphic member declared as '{TypeIdentity.GetCanonicalName(typeof(T))}'",
 					MultidimensionalArrayGuard.TypeValueReason);
 
-			if (BannedTypes.TryGetBanned(specificType, out var banReason)) {
+			string? banReason;
+			bool banned;
+			if (isSelfType) {
+				// The verdict for T itself is cached (see the fields above); the
+				// reason is deliberately not, because it is only ever read on the
+				// refusal path below, where BannedTypes answers it from its own
+				// cache - so the message stays the one the uncached check produces.
+				banned = IsSelfBanned();
+				banReason = null;
+			}
+			else banned = BannedTypes.TryGetBanned(specificType, out banReason);
+
+			if (banned) {
+				if (banReason == null) BannedTypes.TryGetBanned(specificType, out banReason);
 				// The declared slot says nothing about this value, so a banned runtime type here is
 				// data the user put in a place Ceras cannot write. Writing the null marker instead
 				// used to produce a save that looked fine and came back with a null, so the value is
@@ -83,7 +129,7 @@ namespace Ceras.Formatters {
 					$"Reason this type is banned: \"{banReason}\".");
 			}
 
-			var entry = GetOrCreateEntry(specificType);
+			var entry = isSelfType ? GetOrCreateSelfEntry() : GetOrCreateEntry(specificType);
 			if (entry.IsType) { SerializerBinary.WriteUInt32Bias(writer, InlineType, Bias); _typeFormatter.Serialize(writer, (Type)(object)value); return; }
 		// ExternalRootObject support removed
 
@@ -92,8 +138,8 @@ namespace Ceras.Formatters {
 			}
 			else {
 				_ceras.InstanceData.ObjectCache.RegisterObject(value);
-				SerializerBinary.WriteUInt32Bias(writer, ReferenceEquals(typeof(T), specificType) ? NewValueSameType : NewValue, Bias);
-				if (!ReferenceEquals(typeof(T), specificType)) _typeFormatter.Serialize(writer, specificType);
+				SerializerBinary.WriteUInt32Bias(writer, isSelfType ? NewValueSameType : NewValue, Bias);
+				if (!isSelfType) _typeFormatter.Serialize(writer, specificType);
 				try { entry.SerializeDispatcher(writer, value); } catch (Ceras.Exceptions.CerasException) { throw; } catch (Exception e) { throw new Ceras.Exceptions.CerasException($"Error while serializing object of type '{specificType.FullName}'", e); }
 			}
 		}
@@ -126,7 +172,9 @@ namespace Ceras.Formatters {
 				_typeFormatter.Deserialize(ref reader, ref specificType);
 			}
 			else specificType = typeof(T);
-			var entry = GetOrCreateEntry(specificType);
+			// The type a NewValueSameType marker names is T, which is the common
+			// case here as well, so the same cache answers it.
+			var entry = ReferenceEquals(typeof(T), specificType) ? GetOrCreateSelfEntry() : GetOrCreateEntry(specificType);
 
 			if (!entry.IsValueType) {
 				bool allocated = false;
@@ -222,6 +270,38 @@ namespace Ceras.Formatters {
 			// Every field above is assigned; only now is this a dispatcher rather than a shell.
 			entry = built;
 			return built;
+		}
+
+		/// <summary>
+		/// The dispatcher for <typeparamref name="T"/> itself, from the cache the
+		/// <see cref="_selfEntry"/> field keeps. See that field for why the answer is
+		/// stable and why a failed build is left uncached.
+		/// </summary>
+		DispatcherEntry GetOrCreateSelfEntry()
+		{
+			var entry = _selfEntry;
+			if (entry != null) return entry;
+
+			entry = GetOrCreateEntry(typeof(T));
+			// GetOrCreateEntry hands back only a fully built entry and throws without
+			// publishing anything, so this either stores a whole entry or stores nothing.
+			_selfEntry = entry;
+			return entry;
+		}
+
+		/// <summary>
+		/// Whether <typeparamref name="T"/> itself is a banned type. See the field for
+		/// the equivalence argument; the reason string is not cached, because only the
+		/// refusal path reads it and BannedTypes answers it from its own cache there.
+		/// </summary>
+		bool IsSelfBanned()
+		{
+			if (!_selfBanChecked)
+			{
+				_selfBanned = BannedTypes.TryGetBanned(typeof(T), out _);
+				_selfBanChecked = true;
+			}
+			return _selfBanned;
 		}
 
 		
